@@ -1,62 +1,59 @@
-import { useMemo, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import Papa from 'papaparse';
 import * as XLSX from 'xlsx';
 import {
+  Activity,
   Bot,
-  FileText,
+  Code2,
+  Redo2,
   Send,
   Settings,
   Sparkles,
+  Table2,
+  Undo2,
   Upload,
 } from 'lucide-react';
-import { executeToolAction, runAgentTurn, type WorkspaceSnapshot } from './agent/orchestrator';
+import { runCleanAgentTurn } from './agent/orchestrator';
+import { DiagnosisView, PipelineCodeView, TableDiffView } from './components/CleanViews';
 import { SettingsModal } from './components/SettingsModal';
-import {
-  EdaStageView,
-  ExplainStageView,
-  ModelingStageView,
-  PreprocessStageView,
-} from './components/StageViews';
 import { DEMO_DATASETS, getDemoDatasetById } from './data/datasets';
-import { auditDataset } from './engine/preprocess';
-import { buildMarkdownReport } from './engine/report';
+import { createInitialSnapshot } from './engine/cleaner';
+import {
+  exportRowsToCsv,
+  exportRowsToXlsxBuffer,
+  generateCleaningReportMd,
+} from './engine/codegen';
 import type {
   AgentMessage,
   DataRow,
-  EdaReport,
-  ExplainReport,
+  HistorySnapshot,
   LlmSettings,
-  ModelConfig,
-  PreprocessConfig,
-  PreprocessResult,
-  StageId,
-  TaskType,
-  TrainedBundle,
+  ViewTab,
 } from './engine/types';
 
-const STAGES: Array<{ id: StageId; label: string }> = [
-  { id: 'preprocess', label: '1. 预处理' },
-  { id: 'eda', label: '2. EDA探索' },
-  { id: 'modeling', label: '3. 自动建模' },
-  { id: 'explain', label: '4. 评估与解释' },
+const VIEWS: Array<{ id: ViewTab; label: string }> = [
+  { id: 'diagnosis', label: '质量诊断' },
+  { id: 'table', label: '数据与变更对比' },
+  { id: 'pipeline', label: '流水线与代码' },
 ];
 
 const QUICK_PROMPTS = [
-  '一键完成 AKI 全流程分析',
-  '执行数据清洗与异常值截尾',
-  '分析特征共线性并展示 EDA',
-  '精简 Top-8 特征重训并解释高风险样本',
-  '切换到房价数据集并建模预测',
+  '诊断当前数据有哪些质量问题',
+  '一键智能清洗当前数据集',
+  '规范表头并提取带单位的数值',
+  '统一日期格式并去掉重复行',
+  '用中位数填补缺失并做 IQR 截尾',
+  '撤销上一步操作',
 ];
 
-const STORAGE_KEY = 'datapilot_llm_settings_v1';
+const STORAGE_KEY = 'cleanpilot_llm_settings_v1';
 
 function loadLlmSettings(): LlmSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) return JSON.parse(raw) as LlmSettings;
   } catch {
-    // ignore storage error
+    // ignore storage errors
   }
   return {
     enabled: false,
@@ -67,310 +64,178 @@ function loadLlmSettings(): LlmSettings {
   };
 }
 
-function renderFormattedInline(text: string) {
-  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
-  return tokens.map((tok, idx) => {
-    if (tok.startsWith('**') && tok.endsWith('**')) {
-      return <strong key={idx}>{tok.slice(2, -2)}</strong>;
+function renderFormattedText(text: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
     }
-    if (tok.startsWith('`') && tok.endsWith('`')) {
+    if (part.startsWith('`') && part.endsWith('`')) {
       return (
         <code
           key={idx}
           style={{
-            background: 'rgba(15, 41, 66, 0.07)',
+            background: 'rgba(11, 18, 32, 0.06)',
             padding: '1px 5px',
             borderRadius: 4,
-            fontSize: '0.82rem',
+            fontSize: '0.8rem',
+            fontFamily: 'var(--font-mono)',
           }}
         >
-          {tok.slice(1, -1)}
+          {part.slice(1, -1)}
         </code>
       );
     }
-    return tok;
+    return part;
   });
-}
-
-function defaultPreprocessConfig(targetCol: string): PreprocessConfig {
-  return {
-    dropDuplicates: true,
-    dropIdAndConstant: true,
-    imputeMethod: 'median',
-    winsorizeIqr: false,
-    encodeCategoricals: true,
-    scalePreview: true,
-    targetCol,
-  };
-}
-
-function buildInitialModelConfig(
-  rows: DataRow[],
-  columns: string[],
-  targetCol: string,
-  taskType: TaskType
-): ModelConfig {
-  const audit = auditDataset(rows, columns);
-  const features = audit.profiles
-    .filter(
-      (p) =>
-        p.name !== targetCol &&
-        (p.inferredType === 'continuous' || p.inferredType === 'binary')
-    )
-    .map((p) => p.name);
-  return {
-    targetCol,
-    taskType,
-    testRatio: 0.3,
-    cvFolds: 5,
-    seed: 42,
-    selectedFeatures: features,
-  };
 }
 
 export default function App() {
   const initialDs = DEMO_DATASETS[0];
   const [datasetId, setDatasetId] = useState<string>(initialDs.id);
   const [datasetName, setDatasetName] = useState<string>(initialDs.name);
-  const [columns, setColumns] = useState<string[]>(initialDs.columns);
-  const [rows, setRows] = useState<DataRow[]>(initialDs.rows);
-  const [targetCol, setTargetCol] = useState<string>(initialDs.defaultTarget);
-  const [taskType, setTaskType] = useState<TaskType>(initialDs.taskType);
+  const [history, setHistory] = useState<HistorySnapshot[]>(() => [
+    createInitialSnapshot(initialDs.rows, initialDs.columns),
+  ]);
+  const [cursor, setCursor] = useState<number>(0);
 
-  const [stage, setStage] = useState<StageId>('preprocess');
-  const [mobilePane, setMobilePane] = useState<'stage' | 'chat'>('stage');
-  const [preprocessConfig, setPreprocessConfig] = useState<PreprocessConfig>(() =>
-    defaultPreprocessConfig(initialDs.defaultTarget)
-  );
-  const [preprocessResult, setPreprocessResult] = useState<PreprocessResult | undefined>(undefined);
-  const [edaReport, setEdaReport] = useState<EdaReport | undefined>(undefined);
-  const [selectedEdaFeature, setSelectedEdaFeature] = useState<string>('');
-  const [modelConfig, setModelConfig] = useState<ModelConfig>(() =>
-    buildInitialModelConfig(initialDs.rows, initialDs.columns, initialDs.defaultTarget, initialDs.taskType)
-  );
-  const [trainedBundle, setTrainedBundle] = useState<TrainedBundle | undefined>(undefined);
-  const [explainReport, setExplainReport] = useState<ExplainReport | undefined>(undefined);
-  const [selectedSampleIndex, setSelectedSampleIndex] = useState<number>(0);
-
+  const [view, setView] = useState<ViewTab>('diagnosis');
+  const [mobilePane, setMobilePane] = useState<'main' | 'chat'>('main');
   const [llmSettings, setLlmSettings] = useState<LlmSettings>(() => loadLlmSettings());
   const [showSettings, setShowSettings] = useState<boolean>(false);
   const [chatInput, setChatInput] = useState<string>('');
   const [isBusy, setIsBusy] = useState<boolean>(false);
-  const [messages, setMessages] = useState<AgentMessage[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      timestamp: '就绪',
-      mode: 'builtin',
-      content:
-        '您好，我是 **DataPilot AI** 全流程数据分析智能体。当前已加载「儿童急性肾损伤队列 (AKI Clinical, 256×47)」，您可以点击上方快捷指令一键执行端到端分析，或上传自己的 CSV / Excel 数据集。',
-    },
-  ]);
-
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const rawAudit = useMemo(() => auditDataset(rows, columns), [rows, columns]);
-
-  const availableNumericFeatures = useMemo(() => {
-    const workingAudit = preprocessResult ? preprocessResult.afterAudit : rawAudit;
-    return workingAudit.profiles
-      .filter(
-        (p) =>
-          p.name !== targetCol &&
-          (p.inferredType === 'continuous' || p.inferredType === 'binary')
-      )
-      .map((p) => p.name);
-  }, [preprocessResult, rawAudit, targetCol]);
-
-  const currentSnapshot = (): WorkspaceSnapshot => ({
-    datasetId,
-    datasetName,
-    columns,
-    rows,
-    targetCol,
-    taskType,
-    preprocessConfig,
-    preprocessResult,
-    edaReport,
-    modelConfig,
-    trainedBundle,
-    explainReport,
+  const [messages, setMessages] = useState<AgentMessage[]>(() => {
+    const snap = createInitialSnapshot(initialDs.rows, initialDs.columns);
+    return [
+      {
+        id: 'welcome',
+        role: 'assistant',
+        timestamp: '就绪',
+        mode: 'builtin',
+        content: `已载入 **${initialDs.name}**（综合质量分 **${snap.audit.scores.overall}/100**，检测到 **${snap.audit.issues.length}** 类质量问题）。您可以点击右上角「一键智能清洗」，或直接输入自然语言指令让我分步处理。`,
+      },
+    ];
   });
 
-  const applyDatasetPayload = (payload: {
-    id: string;
-    name: string;
-    columns: string[];
-    rows: DataRow[];
-    defaultTarget: string;
-    taskType: TaskType;
-  }): WorkspaceSnapshot => {
-    const nextPre = defaultPreprocessConfig(payload.defaultTarget);
-    const nextMod = buildInitialModelConfig(
-      payload.rows,
-      payload.columns,
-      payload.defaultTarget,
-      payload.taskType
-    );
-    setDatasetId(payload.id);
-    setDatasetName(payload.name);
-    setColumns(payload.columns);
-    setRows(payload.rows);
-    setTargetCol(payload.defaultTarget);
-    setTaskType(payload.taskType);
-    setPreprocessConfig(nextPre);
-    setPreprocessResult(undefined);
-    setEdaReport(undefined);
-    setTrainedBundle(undefined);
-    setExplainReport(undefined);
-    setModelConfig(nextMod);
-    setStage('preprocess');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const initialSnapshot = history[0];
+  const currentSnapshot = history[cursor];
 
-    return {
-      datasetId: payload.id,
-      datasetName: payload.name,
-      columns: payload.columns,
-      rows: payload.rows,
-      targetCol: payload.defaultTarget,
-      taskType: payload.taskType,
-      preprocessConfig: nextPre,
-      modelConfig: nextMod,
-    };
+  const switchDataset = (id: string, name: string, cols: string[], rows: DataRow[]) => {
+    const snap = createInitialSnapshot(rows, cols);
+    setDatasetId(id);
+    setDatasetName(name);
+    setHistory([snap]);
+    setCursor(0);
+    setView('diagnosis');
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `ds-${Date.now()}`,
+        role: 'assistant',
+        timestamp: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+        mode: 'builtin',
+        content: `已切换数据集 **${name}**（${snap.audit.rowCount}×${snap.audit.columnCount}，初始质量分 **${snap.audit.scores.overall}/100**，待处理问题 ${snap.audit.issues.length} 项）。`,
+      },
+    ]);
   };
 
-  const handleSelectBuiltinDataset = (id: string) => {
+  const handleSelectDataset = (id: string) => {
     if (id === '__upload__') {
       fileInputRef.current?.click();
       return;
     }
     const ds = getDemoDatasetById(id);
-    applyDatasetPayload(ds);
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `sys-${Date.now()}`,
-        role: 'assistant',
-        timestamp: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-        mode: 'builtin',
-        content: `已切换至内置数据集 **${ds.name}**（${ds.rows.length} 行 × ${ds.columns.length} 列，目标列 \`${ds.defaultTarget}\`）。`,
-      },
-    ]);
+    switchDataset(ds.id, ds.name, ds.columns, ds.rows);
   };
 
   const handleFileUpload = async (file: File) => {
     const lower = file.name.toLowerCase();
-    let parsedCols: string[] = [];
-    let parsedRows: DataRow[] = [];
+    let cols: string[] = [];
+    let rows: DataRow[] = [];
 
     if (lower.endsWith('.csv') || lower.endsWith('.txt')) {
       const text = await file.text();
-      const res = Papa.parse<DataRow>(text, { header: true, skipEmptyLines: true, dynamicTyping: true });
-      parsedCols = res.meta.fields ?? [];
-      parsedRows = res.data;
+      const res = Papa.parse<DataRow>(text, {
+        header: true,
+        skipEmptyLines: true,
+        dynamicTyping: false,
+      });
+      cols = res.meta.fields ?? [];
+      rows = res.data;
     } else {
       const buf = await file.arrayBuffer();
       const wb = XLSX.read(buf, { type: 'array' });
-      const sheet = wb.Sheets[wb.SheetNames[0]];
-      const jsonRows = XLSX.utils.sheet_to_json<DataRow>(sheet, { defval: null });
-      parsedRows = jsonRows;
-      parsedCols = jsonRows.length > 0 ? Object.keys(jsonRows[0]) : [];
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const jsonRows = XLSX.utils.sheet_to_json<DataRow>(ws, { defval: null });
+      rows = jsonRows;
+      cols = jsonRows.length > 0 ? Object.keys(jsonRows[0]) : [];
     }
 
-    if (parsedCols.length < 2 || parsedRows.length < 10) {
-      alert('文件有效数据过少（需至少 10 行 × 2 列），请检查文件格式。');
+    if (cols.length < 2 || rows.length < 2) {
+      alert('有效数据不足（至少需要 2 行 × 2 列），请检查上传文件。');
       return;
     }
-
-    const guessedTarget = parsedCols.includes('y')
-      ? 'y'
-      : parsedCols.includes('target')
-      ? 'target'
-      : parsedCols[parsedCols.length - 1];
-    const uniqTarget = new Set(parsedRows.map((r) => r[guessedTarget]).filter((v) => v !== null && v !== ''));
-    const guessedTask: TaskType = uniqTarget.size <= 2 ? 'classification' : 'regression';
-
-    applyDatasetPayload({
-      id: `upload-${Date.now()}`,
-      name: `${file.name} (自定义上传)`,
-      columns: parsedCols,
-      rows: parsedRows,
-      defaultTarget: guessedTarget,
-      taskType: guessedTask,
-    });
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `up-${Date.now()}`,
-        role: 'assistant',
-        timestamp: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-        mode: 'builtin',
-        content: `已成功解析自定义文件 **${file.name}**（${parsedRows.length} 行 × ${parsedCols.length} 列，自动推断目标列 \`${guessedTarget}\`，任务类型：${guessedTask === 'classification' ? '二分类' : '回归'}）。`,
-      },
-    ]);
+    switchDataset(`upload-${Date.now()}`, `${file.name} (本地上传)`, cols, rows);
   };
 
-  const applyPatch = (patch: Partial<WorkspaceSnapshot> & { selectedSampleIndex?: number; selectedEdaFeature?: string }) => {
-    if (patch.preprocessConfig) setPreprocessConfig(patch.preprocessConfig);
-    if (patch.preprocessResult) setPreprocessResult(patch.preprocessResult);
-    if (patch.edaReport) setEdaReport(patch.edaReport);
-    if (patch.modelConfig) setModelConfig(patch.modelConfig);
-    if (patch.trainedBundle) setTrainedBundle(patch.trainedBundle);
-    if (patch.explainReport) setExplainReport(patch.explainReport);
-    if (patch.selectedSampleIndex !== undefined) setSelectedSampleIndex(patch.selectedSampleIndex);
-    if (patch.selectedEdaFeature) setSelectedEdaFeature(patch.selectedEdaFeature);
-  };
-
-  const runDirectTool = (toolName: string, args: Record<string, unknown> = {}) => {
-    const res = executeToolAction(toolName, args, currentSnapshot());
-    applyPatch(res.patch);
-    if (res.stage) setStage(res.stage);
-  };
-
-  const handleSendChat = async (textOverride?: string) => {
-    const text = (textOverride ?? chatInput).trim();
-    if (!text || isBusy) return;
-    setChatInput('');
+  const runDirectCommand = async (query: string) => {
+    if (isBusy) return;
     setIsBusy(true);
-
     const userMsg: AgentMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
-      content: text,
+      content: query,
       timestamp: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
     };
     setMessages((prev) => [...prev, userMsg]);
 
     try {
-      const turn = await runAgentTurn({
-        userQuery: text,
-        snapshot: currentSnapshot(),
+      const result = await runCleanAgentTurn({
+        userQuery: query,
+        history,
+        cursor,
+        datasetName,
         llmSettings,
-        onDatasetSwitch: (targetId) => applyDatasetPayload(getDemoDatasetById(targetId)),
       });
-      applyPatch(turn.updatedState);
-      if (turn.nextStage) setStage(turn.nextStage);
-      if (turn.updatedState.exportedMarkdown) {
-        downloadTextFile(`${datasetId}_analysis_report.md`, turn.updatedState.exportedMarkdown);
-      }
+      setHistory(result.nextHistory);
+      setCursor(result.nextCursor);
+      if (result.targetView) setView(result.targetView);
 
-      const botMsg: AgentMessage = {
-        id: `a-${Date.now()}`,
-        role: 'assistant',
-        content: turn.replyText,
-        thought: turn.thought,
-        toolCalls: turn.toolCalls,
-        targetStage: turn.nextStage,
-        mode: turn.mode,
-        timestamp: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
-      };
-      setMessages((prev) => [...prev, botMsg]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          content: result.replyText,
+          thought: result.thought,
+          toolCalls: result.toolCalls,
+          targetView: result.targetView,
+          mode: result.mode,
+          timestamp: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+        },
+      ]);
     } finally {
       setIsBusy(false);
     }
   };
 
-  const downloadTextFile = (filename: string, content: string) => {
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const handleIssueFix = async (toolName: string, args: Record<string, unknown>) => {
+    const labelMap: Record<string, string> = {
+      normalize_headers: '规范字段表头',
+      standardize_text_and_nulls: '统一伪缺失与文本空格大小写',
+      extract_numeric_units: '剥离单位与千分位提取数值',
+      standardize_dates: '统一日期为 ISO 格式',
+      remove_duplicates: '剔除完全重复记录',
+      drop_redundant_columns: '移除零方差常数列',
+      impute_missing: `用${args.strategy === 'mean' ? '均值' : '中位数'}填补缺失值`,
+      handle_outliers: '对连续特征异常值做 IQR 截尾',
+    };
+    await runDirectCommand(labelMap[toolName] ?? '一键智能清洗当前数据集');
+  };
+
+  const downloadBlob = (blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -379,52 +244,40 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleExportReport = () => {
-    const md = buildMarkdownReport({
-      datasetName,
-      preprocess: preprocessResult,
-      eda: edaReport,
-      bundle: trainedBundle,
-      explain: explainReport,
-    });
-    downloadTextFile(`${datasetId}_datapilot_report.md`, md);
-  };
-
   return (
     <div>
       <header className="topbar">
         <div className="brand-group">
-          <div className="brand-mark">DP</div>
-          <h1 className="brand-title">DataPilot AI</h1>
+          <svg width="26" height="26" viewBox="0 0 26 26" fill="none" aria-hidden="true">
+            <rect width="26" height="26" rx="7" fill="#0B1220" />
+            <path d="M7 9.5H19M7 13.5H14.5M7 17.5H12" stroke="#FFFFFF" strokeWidth="2" strokeLinecap="round" />
+            <circle cx="18" cy="17" r="2.6" fill="#2563EB" />
+          </svg>
+          <h1 className="brand-title">CleanPilot AI</h1>
         </div>
 
-        <nav className="segmented-stepper" aria-label="分析阶段导航">
-          {STAGES.map((st) => {
-            const isDone =
-              (st.id === 'preprocess' && Boolean(preprocessResult)) ||
-              (st.id === 'eda' && Boolean(edaReport)) ||
-              (st.id === 'modeling' && Boolean(trainedBundle)) ||
-              (st.id === 'explain' && Boolean(explainReport));
-            return (
-              <button
-                key={st.id}
-                type="button"
-                className={`step-btn ${stage === st.id ? 'active' : ''}`}
-                onClick={() => setStage(st.id)}
-              >
-                <span className={`step-dot ${isDone ? 'done' : ''}`} />
-                {st.label}
-              </button>
-            );
-          })}
+        <nav className="segmented-nav" aria-label="主视图切换">
+          {VIEWS.map((v) => (
+            <button
+              key={v.id}
+              type="button"
+              className={`nav-tab ${view === v.id ? 'active' : ''}`}
+              onClick={() => setView(v.id)}
+            >
+              {v.id === 'diagnosis' && <Activity size={14} />}
+              {v.id === 'table' && <Table2 size={14} />}
+              {v.id === 'pipeline' && <Code2 size={14} />}
+              {v.label}
+            </button>
+          ))}
         </nav>
 
-        <div className="topbar-controls">
+        <div className="topbar-actions">
           <select
             aria-label="选择数据集"
-            className="select-control"
+            className="select-modern"
             value={datasetId.startsWith('upload-') ? '__custom__' : datasetId}
-            onChange={(e) => handleSelectBuiltinDataset(e.target.value)}
+            onChange={(e) => handleSelectDataset(e.target.value)}
           >
             {DEMO_DATASETS.map((d) => (
               <option key={d.id} value={d.id}>
@@ -441,96 +294,122 @@ export default function App() {
             accept=".csv,.xlsx,.xls,.txt"
             style={{ display: 'none' }}
             onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (file) void handleFileUpload(file);
+              const f = e.target.files?.[0];
+              if (f) void handleFileUpload(f);
               e.target.value = '';
             }}
           />
 
           <button
             type="button"
-            className="btn-secondary"
+            className="btn-ghost"
             onClick={() => fileInputRef.current?.click()}
-            title="上传 CSV 或 Excel 数据集"
+            title="上传 CSV 或 Excel"
           >
-            <Upload size={14} /> 上传数据
+            <Upload size={14} /> 上传
           </button>
 
           <button
             type="button"
-            className="btn-secondary"
-            onClick={() => setShowSettings(true)}
-            title="配置外部大模型 API"
+            className="btn-icon"
+            disabled={cursor <= 0}
+            onClick={() => setCursor((c) => Math.max(0, c - 1))}
+            title="撤销上一步"
+            aria-label="撤销"
           >
-            <Settings size={14} /> {llmSettings.enabled ? 'LLM已启用' : '免Key引擎'}
+            <Undo2 size={15} />
           </button>
 
-          <button type="button" className="btn-primary" onClick={handleExportReport}>
-            <FileText size={14} /> 导出报告
+          <button
+            type="button"
+            className="btn-icon"
+            disabled={cursor >= history.length - 1}
+            onClick={() => setCursor((c) => Math.min(history.length - 1, c + 1))}
+            title="重做"
+            aria-label="重做"
+          >
+            <Redo2 size={15} />
+          </button>
+
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => setShowSettings(true)}
+            title="大模型 API 配置"
+          >
+            <Settings size={14} /> {llmSettings.enabled ? 'LLM 已启' : '免 Key'}
+          </button>
+
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={isBusy}
+            onClick={() => void runDirectCommand('一键智能清洗当前数据集')}
+          >
+            <Sparkles size={14} /> 一键智能清洗
           </button>
         </div>
       </header>
 
-      <div className="mobile-pane-switch">
+      <div className="mobile-switcher">
         <button
           type="button"
-          className={`step-btn ${mobilePane === 'stage' ? 'active' : ''}`}
-          onClick={() => setMobilePane('stage')}
+          className={`nav-tab ${mobilePane === 'main' ? 'active' : ''}`}
+          onClick={() => setMobilePane('main')}
         >
-          分析工作台
+          清洗工作台
         </button>
         <button
           type="button"
-          className={`step-btn ${mobilePane === 'chat' ? 'active' : ''}`}
+          className={`nav-tab ${mobilePane === 'chat' ? 'active' : ''}`}
           onClick={() => setMobilePane('chat')}
         >
           智能体对话 ({messages.length})
         </button>
       </div>
 
-      <main className="workspace-shell">
-        <aside className={`agent-pane ${mobilePane !== 'chat' ? 'pane-hidden-mobile' : ''}`}>
-          <div className="agent-header">
+      <main className="workspace-grid">
+        <aside className={`copilot-pane ${mobilePane !== 'chat' ? 'hidden-mobile' : ''}`}>
+          <div className="copilot-head">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Bot size={18} color="var(--brand-navy)" />
-              <h2>数据分析智能体</h2>
+              <Bot size={18} color="var(--text-ink)" />
+              <h2>数据清洗智能体</h2>
             </div>
-            <span className="mode-label">
-              {llmSettings.enabled && llmSettings.apiKey ? llmSettings.model : '本地免Key推理'}
+            <span className="copilot-mode">
+              {llmSettings.enabled && llmSettings.apiKey ? llmSettings.model : '免 Key 规则引擎'}
             </span>
           </div>
 
-          <div className="quick-prompts">
+          <div className="prompt-strip">
             {QUICK_PROMPTS.map((qp) => (
               <button
                 key={qp}
                 type="button"
-                className="prompt-btn"
+                className="prompt-pill"
                 disabled={isBusy}
-                onClick={() => void handleSendChat(qp)}
+                onClick={() => void runDirectCommand(qp)}
               >
-                <Sparkles size={11} style={{ marginRight: 4, verticalAlign: '-1px' }} />
                 {qp}
               </button>
             ))}
           </div>
 
-          <div className="chat-scroll">
+          <div className="chat-stream">
             {messages.map((m) => (
-              <div key={m.id} className={`msg-card ${m.role}`}>
+              <div key={m.id} className={`bubble ${m.role}`}>
                 <div style={{ whiteSpace: 'pre-wrap' }}>
-                  {m.role === 'assistant' ? renderFormattedInline(m.content) : m.content}
+                  {m.role === 'assistant' ? renderFormattedText(m.content) : m.content}
                 </div>
                 {m.thought && (
-                  <div className="trace-box">
+                  <div className="trace-section">
                     <div>
                       <strong>推理规划：</strong>
                       {m.thought}
                     </div>
                     {m.toolCalls?.map((tc) => (
-                      <div key={tc.id} className="trace-item">
-                        <div className="trace-tool-name">
-                          Tool: {tc.toolName} ({tc.durationMs} ms)
+                      <div key={tc.id} className="trace-row">
+                        <div className="trace-tool">
+                          {tc.toolName} ({tc.durationMs} ms)
                         </div>
                         <div>{tc.observation}</div>
                       </div>
@@ -542,17 +421,20 @@ export default function App() {
           </div>
 
           <form
-            className="chat-input-bar"
+            className="chat-composer"
             onSubmit={(e) => {
               e.preventDefault();
-              void handleSendChat();
+              const txt = chatInput.trim();
+              if (!txt) return;
+              setChatInput('');
+              void runDirectCommand(txt);
             }}
           >
             <input
               className="chat-input"
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="输入分析指令，如：一键完成全流程分析..."
+              placeholder="输入清洗指令，如：把带单位的数值转成数字..."
               disabled={isBusy}
             />
             <button type="submit" className="btn-primary" disabled={isBusy} aria-label="发送指令">
@@ -561,51 +443,58 @@ export default function App() {
           </form>
         </aside>
 
-        <section className={`main-stage ${mobilePane !== 'stage' ? 'pane-hidden-mobile' : ''}`}>
-          {stage === 'preprocess' && (
-            <PreprocessStageView
+        <section className={`main-canvas ${mobilePane !== 'main' ? 'hidden-mobile' : ''}`}>
+          {view === 'diagnosis' && (
+            <DiagnosisView
               datasetName={datasetName}
-              rawAudit={rawAudit}
-              config={preprocessConfig}
-              result={preprocessResult}
-              onConfigChange={setPreprocessConfig}
-              onRunPreprocess={() => runDirectTool('audit_and_preprocess', {})}
-              onDownloadCsv={() => {
-                if (preprocessResult) {
-                  downloadTextFile(`${datasetId}_cleaned.csv`, preprocessResult.csvExport);
-                }
-              }}
+              initialSnapshot={initialSnapshot}
+              currentSnapshot={currentSnapshot}
+              onRunIssueFix={(tool, args) => void handleIssueFix(tool, args)}
+              onRunSmartClean={() => void runDirectCommand('一键智能清洗当前数据集')}
             />
           )}
 
-          {stage === 'eda' && (
-            <EdaStageView
-              eda={edaReport}
-              selectedFeature={selectedEdaFeature}
-              onSelectFeature={setSelectedEdaFeature}
-              onRunEda={() => runDirectTool('run_eda', {})}
-            />
-          )}
+          {view === 'table' && <TableDiffView snapshot={currentSnapshot} />}
 
-          {stage === 'modeling' && (
-            <ModelingStageView
-              availableFeatures={availableNumericFeatures}
-              modelConfig={modelConfig}
-              bundle={trainedBundle}
-              onConfigChange={setModelConfig}
-              onRunModeling={(topK) =>
-                runDirectTool('train_and_compare_models', topK ? { useTopK: topK } : {})
+          {view === 'pipeline' && (
+            <PipelineCodeView
+              datasetName={datasetName}
+              snapshot={currentSnapshot}
+              canUndo={cursor > 0}
+              onUndo={() => setCursor((c) => Math.max(0, c - 1))}
+              onReset={() => setCursor(0)}
+              onExportCsv={() =>
+                downloadBlob(
+                  new Blob([exportRowsToCsv(currentSnapshot.columns, currentSnapshot.rows)], {
+                    type: 'text/csv;charset=utf-8',
+                  }),
+                  `${datasetId}_cleaned.csv`
+                )
               }
-            />
-          )}
-
-          {stage === 'explain' && (
-            <ExplainStageView
-              bundle={trainedBundle}
-              explain={explainReport}
-              selectedSampleIndex={selectedSampleIndex}
-              onSelectSample={setSelectedSampleIndex}
-              onRunExplain={() => runDirectTool('evaluate_and_explain', { caseFocus: 'high_risk' })}
+              onExportXlsx={() =>
+                downloadBlob(
+                  new Blob([exportRowsToXlsxBuffer(currentSnapshot.columns, currentSnapshot.rows)], {
+                    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                  }),
+                  `${datasetId}_cleaned.xlsx`
+                )
+              }
+              onExportMd={() =>
+                downloadBlob(
+                  new Blob(
+                    [
+                      generateCleaningReportMd(
+                        datasetName,
+                        initialSnapshot.audit,
+                        currentSnapshot.audit,
+                        currentSnapshot.steps
+                      ),
+                    ],
+                    { type: 'text/markdown;charset=utf-8' }
+                  ),
+                  `${datasetId}_cleaning_audit.md`
+                )
+              }
             />
           )}
         </section>

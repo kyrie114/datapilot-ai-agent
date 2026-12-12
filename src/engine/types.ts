@@ -1,28 +1,38 @@
 export type CellValue = string | number | boolean | null | undefined;
 export type DataRow = Record<string, CellValue>;
-export type TaskType = 'classification' | 'regression';
-export type StageId = 'preprocess' | 'eda' | 'modeling' | 'explain';
+export type ViewTab = 'diagnosis' | 'table' | 'pipeline';
 
 export interface DatasetPayload {
   id: string;
   name: string;
   domain: string;
   description: string;
-  defaultTarget: string;
-  taskType: TaskType;
   columns: string[];
   rows: DataRow[];
 }
 
-export type InferredColumnType = 'continuous' | 'binary' | 'categorical' | 'id' | 'date' | 'constant';
+export type InferredColumnType =
+  | 'continuous'
+  | 'binary'
+  | 'categorical'
+  | 'date'
+  | 'id'
+  | 'constant';
 
-export interface ColumnProfile {
+export interface ColumnAudit {
   name: string;
   inferredType: InferredColumnType;
-  missingCount: number;
-  missingRate: number;
+  trueMissingCount: number;
+  pseudoMissingCount: number;
+  totalMissingCount: number;
+  missingRatePct: number;
+  whitespaceOrCaseDirtyCount: number;
+  unitPollutedCount: number;
+  mixedDateCount: number;
   uniqueCount: number;
   outlierCount: number;
+  negativeOutlierCount: number;
+  headerIssue: string | null;
   mean?: number;
   std?: number;
   median?: number;
@@ -34,196 +44,92 @@ export interface ColumnProfile {
   sampleValues: string[];
 }
 
-export interface AuditReport {
+export interface QualityScoreBreakdown {
+  overall: number;
+  completeness: number;
+  uniqueness: number;
+  consistency: number;
+  validity: number;
+  schemaHygiene: number;
+}
+
+export type IssueSeverity = 'high' | 'medium' | 'low';
+
+export interface DiagnosticIssue {
+  id: string;
+  severity: IssueSeverity;
+  issueType:
+    | 'header_dirty'
+    | 'pseudo_null_or_case'
+    | 'unit_polluted'
+    | 'date_format'
+    | 'duplicates'
+    | 'constant_column'
+    | 'missing_values'
+    | 'outliers';
+  title: string;
+  description: string;
+  affectedColumns: string[];
+  affectedCount: number;
+  recommendedTool: string;
+  defaultArgs: Record<string, unknown>;
+}
+
+export interface AuditSummary {
   rowCount: number;
   columnCount: number;
   duplicateRowCount: number;
+  duplicateRowIndices: number[];
   totalMissingCells: number;
-  missingRatePct: number;
+  trueMissingCells: number;
+  pseudoMissingCells: number;
+  whitespaceOrCaseCells: number;
+  unitPollutedCells: number;
+  mixedDateCells: number;
+  outlierCells: number;
+  headerDirtyCount: number;
   constantColumns: string[];
   idLikeColumns: string[];
-  numericColumns: string[];
-  binaryColumns: string[];
-  categoricalColumns: string[];
-  profiles: ColumnProfile[];
+  scores: QualityScoreBreakdown;
+  issues: DiagnosticIssue[];
+  columns: ColumnAudit[];
 }
 
-export interface PreprocessConfig {
-  dropDuplicates: boolean;
-  dropIdAndConstant: boolean;
-  imputeMethod: 'median' | 'mean' | 'mode' | 'drop_rows';
-  winsorizeIqr: boolean;
-  encodeCategoricals: boolean;
-  scalePreview: boolean;
-  targetCol: string;
+export interface CellDiff {
+  rowIndex: number;
+  column: string;
+  before: string;
+  after: string;
+  stepId: string;
 }
 
-export interface PreprocessResult {
-  config: PreprocessConfig;
-  beforeAudit: AuditReport;
-  afterAudit: AuditReport;
-  cleanedColumns: string[];
-  cleanedRows: DataRow[];
-  actionsLog: string[];
-  csvExport: string;
+export interface CleaningStepRecord {
+  id: string;
+  toolName: string;
+  title: string;
+  summary: string;
+  timestamp: string;
+  cellsChanged: number;
+  rowsRemoved: number;
+  colsRemoved: number;
+  colsRenamed: number;
+  diffs: CellDiff[];
+  pythonSnippet: string;
 }
 
-export interface CollinearityPair {
-  featureA: string;
-  featureB: string;
-  correlation: number;
-  absCorrelation: number;
-}
-
-export interface TargetFeatureAssociation {
-  feature: string;
-  type: InferredColumnType;
-  score: number;
-  pValueApprox: number;
-  direction: 'positive' | 'negative' | 'mixed';
-  missingRate: number;
-}
-
-export interface FeatureDistribution {
-  feature: string;
-  kind: 'histogram' | 'bar';
-  bins: string[];
-  counts: number[];
-  positiveCounts?: number[];
-  negativeCounts?: number[];
-}
-
-export interface EdaReport {
-  targetCol: string;
-  taskType: TaskType;
-  rowCount: number;
-  featureCount: number;
-  targetSummary: {
-    positiveCount?: number;
-    negativeCount?: number;
-    positiveRate?: number;
-    mean?: number;
-    std?: number;
-    median?: number;
-    min?: number;
-    max?: number;
-  };
-  heatmapFeatures: string[];
-  correlationMatrix: number[][];
-  collinearityPairs: CollinearityPair[];
-  rankedAssociations: TargetFeatureAssociation[];
-  distributions: Record<string, FeatureDistribution>;
-}
-
-export interface ModelConfig {
-  targetCol: string;
-  taskType: TaskType;
-  testRatio: number;
-  cvFolds: number;
-  seed: number;
-  selectedFeatures: string[];
-}
-
-export interface ClassificationMetrics {
-  rocAuc: number;
-  prAuc: number;
-  brierScore: number;
-  ece: number;
-  accuracy: number;
-  sensitivity: number;
-  specificity: number;
-  f1: number;
-  threshold: number;
-  tp: number;
-  fp: number;
-  tn: number;
-  fn: number;
-  rocCurve: Array<{ fpr: number; tpr: number }>;
-  calibrationCurve: Array<{ meanPred: number; fracPos: number; count: number }>;
-  dcaCurve: Array<{ threshold: number; modelNetBenefit: number; allNetBenefit: number }>;
-}
-
-export interface RegressionMetrics {
-  r2: number;
-  rmse: number;
-  mae: number;
-  pearsonR: number;
-  scatterPoints: Array<{ actual: number; predicted: number }>;
-}
-
-export interface ModelBenchmarkItem {
-  name: string;
-  displayName: string;
-  taskType: TaskType;
-  isWinner: boolean;
-  cvPrimaryMean: number;
-  cvPrimaryStd: number;
-  cvPrimaryLabel: string;
-  cvSecondaryMean: number;
-  cvSecondaryLabel: string;
-  testClassification?: ClassificationMetrics;
-  testRegression?: RegressionMetrics;
-  trainTimeMs: number;
-}
-
-export interface TrainedBundle {
-  config: ModelConfig;
-  featureNames: string[];
-  trainIndices: number[];
-  testIndices: number[];
-  trainMatrix: number[][];
-  trainTarget: number[];
-  testMatrix: number[][];
-  testTarget: number[];
-  winnerName: string;
-  winnerDisplayName: string;
-  benchmarks: ModelBenchmarkItem[];
-  predictTestProbsOrValues: (rowsMatrix: number[][]) => number[];
-  basePrediction: number;
-  testPredictions: number[];
-}
-
-export interface GlobalImportanceItem {
-  feature: string;
-  permutationImportance: number;
-  meanAbsAttribution: number;
-  directionCorr: number;
-}
-
-export interface LocalContribution {
-  feature: string;
-  featureValue: number;
-  contribution: number;
-}
-
-export interface SampleExplanation {
-  sampleIndex: number;
-  actualTarget: number;
-  predictedValue: number;
-  baseValue: number;
-  additivityError: number;
-  contributions: LocalContribution[];
-  tag?: 'low_risk' | 'high_risk' | 'median_case';
-}
-
-export interface ExplainReport {
-  winnerName: string;
-  winnerDisplayName: string;
-  taskType: TaskType;
-  featureCount: number;
-  globalImportances: GlobalImportanceItem[];
-  topKFeatures: string[];
-  topKCumulativeSharePct: number;
-  sampleExplanations: SampleExplanation[];
-  featuredLowRiskIndex: number;
-  featuredHighRiskIndex: number;
+export interface HistorySnapshot {
+  columns: string[];
+  rows: DataRow[];
+  audit: AuditSummary;
+  steps: CleaningStepRecord[];
+  cellDiffMap: Record<string, { before: string; after: string; stepId: string }>;
+  modifiedRowIndices: number[];
 }
 
 export interface ToolCallRecord {
   id: string;
   toolName: string;
   argsSummary: string;
-  status: 'running' | 'done' | 'error';
   observation: string;
   durationMs: number;
 }
@@ -235,7 +141,7 @@ export interface AgentMessage {
   timestamp: string;
   thought?: string;
   toolCalls?: ToolCallRecord[];
-  targetStage?: StageId;
+  targetView?: ViewTab;
   mode?: 'builtin' | 'llm';
 }
 

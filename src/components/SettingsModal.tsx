@@ -25,23 +25,23 @@ export function SettingsModal({ settings, onSave, onClose }: SettingsModalProps)
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="大模型增强配置">
       <div className="modal-panel">
-        <div className="panel-title-row" style={{ marginBottom: 0 }}>
+        <div className="card-head" style={{ marginBottom: 0 }}>
           <h3>大模型 API 增强配置（可选）</h3>
-          <button type="button" className="btn-secondary" onClick={onClose} aria-label="关闭弹窗">
+          <button type="button" className="btn-icon" onClick={onClose} aria-label="关闭弹窗">
             <X size={15} />
           </button>
         </div>
         <p style={{ margin: 0, fontSize: 'var(--text-sm)', color: 'var(--text-secondary)' }}>
-          默认内置免 Key 规则与全流程计算引擎即可完成全部统计与建模。如需接入外部大模型做多轮自然语言推理与报告润色，密钥仅存储在您的本地浏览器（localStorage），不会上传任何托管服务器。
+          默认内置免 Key 规则引擎即可完成全部 9 类数据清洗算子调度。配置外部 API 后，仅向接口发送清洗指令与统计摘要，原始数据表保留在本地浏览器内存中。
         </p>
 
-        <label className="checkbox-label">
+        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
           <input
             type="checkbox"
             checked={draft.enabled}
             onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
           />
-          启用外部 OpenAI 兼容 API（Function Calling + 结论润色）
+          启用外部 OpenAI 兼容 API（Function Calling + 摘要润色）
         </label>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -49,7 +49,7 @@ export function SettingsModal({ settings, onSave, onClose }: SettingsModalProps)
             <button
               key={p.label}
               type="button"
-              className="prompt-btn"
+              className="prompt-pill"
               onClick={() =>
                 setDraft({
                   ...draft,
@@ -85,7 +85,7 @@ export function SettingsModal({ settings, onSave, onClose }: SettingsModalProps)
         </label>
 
         <label className="field-group">
-          <span>API Key（仅存本地）</span>
+          <span>API Key（仅保存在本地浏览器）</span>
           <input
             className="field-input"
             type="password"
@@ -96,7 +96,7 @@ export function SettingsModal({ settings, onSave, onClose }: SettingsModalProps)
         </label>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
-          <button type="button" className="btn-secondary" onClick={onClose}>
+          <button type="button" className="btn-ghost" onClick={onClose}>
             取消
           </button>
           <button

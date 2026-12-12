@@ -11,19 +11,56 @@ export interface AgentToolSchema {
   };
 }
 
-export const AGENT_TOOLS: AgentToolSchema[] = [
+export const CLEANING_TOOLS: AgentToolSchema[] = [
   {
     type: 'function',
     function: {
-      name: 'load_dataset',
-      description: '切换或检查当前加载的数据集元信息，支持 aki（儿童急性肾损伤队列）或 house（城市房价数据集）',
+      name: 'diagnose_quality',
+      description: '对当前数据集执行全面质量审计，输出 5 维质量评分与具体脏数据问题列表',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'run_smart_clean',
+      description: '按最优依赖顺序一键执行全套智能数据清洗（表头规范→伪缺失与文本统一→单位提取→日期标准化→去重→删常数列→缺失填补→IQR截尾）',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'normalize_headers',
+      description: '清理字段表头首尾空格、修正常见拼写错误（如 distirct→district）并统一为 snake_case',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'standardize_text_and_nulls',
+      description: '清除文本首尾空格、统一类别大小写，并将 NA / N/A / - / ? / null 等伪缺失占位符转换为标准 NULL',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'extract_numeric_units',
+      description: '从带单位或千分位逗号的字符串中剥离单位并提取纯浮点数（如 120.5 mg/dL, 38.2℃, 45%, 1,250）',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'standardize_dates',
+      description: '将 YYYY/M/D、YYYY.M.D 等混合日期统一格式化为 ISO YYYY-MM-DD',
       parameters: {
         type: 'object',
         properties: {
-          datasetId: {
-            type: 'string',
-            description: '内置数据集标识：aki 或 house',
-          },
+          deriveYear: { type: 'string', description: '是否派生 _year 年份数值列（true/false）' },
         },
       },
     },
@@ -31,19 +68,20 @@ export const AGENT_TOOLS: AgentToolSchema[] = [
   {
     type: 'function',
     function: {
-      name: 'audit_and_preprocess',
-      description: '执行全表数据质量审计与预处理（去重、剔除ID/常数列、缺失值中位数/均值填补、类别编码与IQR异常值截尾）',
+      name: 'remove_duplicates',
+      description: '检测并移除整行内容完全重复的记录',
+      parameters: { type: 'object', properties: {} },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'drop_redundant_columns',
+      description: '移除零方差常数列及可选移除主键 ID 列',
       parameters: {
         type: 'object',
         properties: {
-          winsorizeIqr: {
-            type: 'boolean',
-            description: '是否对连续特征启用 1.5×IQR 截尾处理',
-          },
-          imputeMethod: {
-            type: 'string',
-            description: '缺失值处理策略：median | mean | mode | drop_rows',
-          },
+          dropId: { type: 'string', description: '是否同时移除 ID 主键列（true/false）' },
         },
       },
     },
@@ -51,15 +89,12 @@ export const AGENT_TOOLS: AgentToolSchema[] = [
   {
     type: 'function',
     function: {
-      name: 'run_eda',
-      description: '执行探索性数据分析：目标变量分布、相关性热力图、高共线性特征对(|r|>=0.60)审计与单变量关联排序',
+      name: 'impute_missing',
+      description: '对缺失单元格执行填补或删除含缺失行',
       parameters: {
         type: 'object',
         properties: {
-          focusFeature: {
-            type: 'string',
-            description: '可选：指定希望重点查看分布直方图的特征列名',
-          },
+          strategy: { type: 'string', description: 'median | mean | mode | drop_rows' },
         },
       },
     },
@@ -67,15 +102,12 @@ export const AGENT_TOOLS: AgentToolSchema[] = [
   {
     type: 'function',
     function: {
-      name: 'select_top_features',
-      description: '基于当前模型全局重要度或单变量相关性筛选 Top-K 核心特征，用于轻量化重训对比',
+      name: 'handle_outliers',
+      description: '对连续数值列中的离群异常点与非法负值执行 1.5×IQR 截尾、±3σ 截尾或删行',
       parameters: {
         type: 'object',
         properties: {
-          topK: {
-            type: 'number',
-            description: '保留的特征数量，例如 8',
-          },
+          method: { type: 'string', description: 'iqr_winsorize | zscore_clip | remove_rows' },
         },
       },
     },
@@ -83,44 +115,9 @@ export const AGENT_TOOLS: AgentToolSchema[] = [
   {
     type: 'function',
     function: {
-      name: 'train_and_compare_models',
-      description: '执行零泄漏 7:3 分层划分与 5 折交叉验证多模型训练对比（分类：GBDT/随机森林/逻辑回归/决策树；回归：GBDT/随机森林/Ridge），按 CV 主指标自动选出冠军模型',
-      parameters: {
-        type: 'object',
-        properties: {
-          useTopK: {
-            type: 'number',
-            description: '可选：仅使用 Top-K 特征建模，不传则使用当前选中全部特征',
-          },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'evaluate_and_explain',
-      description: '计算冠军模型的全局特征重要度（Permutation + 均值归因）及测试集个案局部归因瀑布图，并自动定位典型低/高风险样本',
-      parameters: {
-        type: 'object',
-        properties: {
-          caseFocus: {
-            type: 'string',
-            description: '关注样本类型：high_risk | low_risk | all',
-          },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'export_report',
-      description: '汇总四个阶段的真实审计统计、CV对比表与SHAP归因结论，生成结构化 Markdown 分析报告',
-      parameters: {
-        type: 'object',
-        properties: {},
-      },
+      name: 'undo_last_step',
+      description: '撤销最近一次清洗步骤，恢复到上一步历史快照',
+      parameters: { type: 'object', properties: {} },
     },
   },
 ];

@@ -1,473 +1,270 @@
-import { runEda } from '../engine/eda';
-import { runExplainability } from '../engine/explain';
-import { trainAndBenchmarkModels } from '../engine/modeling';
-import { auditDataset, runPreprocessing } from '../engine/preprocess';
-import { buildMarkdownReport } from '../engine/report';
+import {
+  applyStepToSnapshot,
+  dropRedundantColumns,
+  extractNumericUnits,
+  handleOutliers,
+  imputeMissing,
+  normalizeHeaders,
+  removeDuplicates,
+  runSmartCleanPipeline,
+  standardizeDates,
+  standardizeTextAndNulls,
+} from '../engine/cleaner';
+import { generatePandasScript } from '../engine/codegen';
 import type {
-  DataRow,
-  EdaReport,
-  ExplainReport,
+  HistorySnapshot,
   LlmSettings,
-  ModelConfig,
-  PreprocessConfig,
-  PreprocessResult,
-  StageId,
-  TaskType,
   ToolCallRecord,
-  TrainedBundle,
+  ViewTab,
 } from '../engine/types';
-import { AGENT_TOOLS } from './tools';
+import { CLEANING_TOOLS } from './tools';
 
-export interface WorkspaceSnapshot {
-  datasetId: string;
-  datasetName: string;
-  columns: string[];
-  rows: DataRow[];
-  targetCol: string;
-  taskType: TaskType;
-  preprocessConfig: PreprocessConfig;
-  preprocessResult?: PreprocessResult;
-  edaReport?: EdaReport;
-  modelConfig: ModelConfig;
-  trainedBundle?: TrainedBundle;
-  explainReport?: ExplainReport;
-}
-
-export interface AgentTurnResult {
+export interface AgentRunResult {
   replyText: string;
   thought: string;
   toolCalls: ToolCallRecord[];
-  nextStage?: StageId;
+  nextHistory: HistorySnapshot[];
+  nextCursor: number;
+  targetView?: ViewTab;
   mode: 'builtin' | 'llm';
-  updatedState: Partial<WorkspaceSnapshot> & {
-    selectedSampleIndex?: number;
-    selectedEdaFeature?: string;
-    exportedMarkdown?: string;
-  };
 }
 
-function getWorkingRowsAndCols(state: WorkspaceSnapshot): { rows: DataRow[]; cols: string[] } {
-  if (state.preprocessResult) {
-    return {
-      rows: state.preprocessResult.cleanedRows,
-      cols: state.preprocessResult.cleanedColumns,
-    };
-  }
-  return { rows: state.rows, cols: state.columns };
-}
-
-function getNumericCandidateFeatures(rows: DataRow[], cols: string[], targetCol: string): string[] {
-  const audit = auditDataset(rows, cols);
-  return audit.profiles
-    .filter(
-      (p) =>
-        p.name !== targetCol &&
-        (p.inferredType === 'continuous' || p.inferredType === 'binary')
-    )
-    .map((p) => p.name);
-}
-
-export function executeToolAction(
+function executeSingleCleanTool(
   toolName: string,
   args: Record<string, unknown>,
-  snapshot: WorkspaceSnapshot,
-  onDatasetSwitch?: (datasetId: string) => WorkspaceSnapshot | null
+  history: HistorySnapshot[],
+  cursor: number,
+  datasetName: string
 ): {
   observation: string;
-  patch: AgentTurnResult['updatedState'];
-  stage?: StageId;
-  snapshotForNext: WorkspaceSnapshot;
+  nextHistory: HistorySnapshot[];
+  nextCursor: number;
+  targetView?: ViewTab;
 } {
-  let working = { ...snapshot };
-  const patch: AgentTurnResult['updatedState'] = {};
+  const active = history[cursor];
+  const baseHist = history.slice(0, cursor + 1);
 
-  if (toolName === 'load_dataset') {
-    const id = String(args.datasetId ?? working.datasetId);
-    if (onDatasetSwitch && id !== working.datasetId) {
-      const switched = onDatasetSwitch(id);
-      if (switched) {
-        working = switched;
-        Object.assign(patch, switched);
-      }
+  if (toolName === 'diagnose_quality') {
+    const a = active.audit;
+    const topIssues = a.issues.slice(0, 4).map((it) => it.title).join('；');
+    return {
+      observation:
+        a.issues.length > 0
+          ? `当前综合质量分 ${a.scores.overall}/100（完整度 ${a.scores.completeness}、一致性 ${a.scores.consistency}、有效性 ${a.scores.validity}）。检出 ${a.issues.length} 类问题：${topIssues}。`
+          : `当前综合质量分 ${a.scores.overall}/100，未检出明显脏数据缺陷。`,
+      nextHistory: history,
+      nextCursor: cursor,
+      targetView: 'diagnosis',
+    };
+  }
+
+  if (toolName === 'undo_last_step') {
+    if (cursor <= 0) {
+      return {
+        observation: '当前已是原始未清洗状态，无可撤销步骤。',
+        nextHistory: history,
+        nextCursor: cursor,
+        targetView: 'pipeline',
+      };
     }
+    const prevSnap = history[cursor - 1];
     return {
-      observation: `已就绪数据集「${working.datasetName}」（${working.rows.length} 行 × ${working.columns.length} 列，目标列 ${working.targetCol}）。`,
-      patch,
-      stage: 'preprocess',
-      snapshotForNext: working,
+      observation: `已撤销上一步操作，恢复至质量分 ${prevSnap.audit.scores.overall}/100（已执行 ${prevSnap.steps.length} 步）。`,
+      nextHistory: history,
+      nextCursor: cursor - 1,
+      targetView: 'pipeline',
     };
   }
 
-  if (toolName === 'audit_and_preprocess') {
-    const cfg: PreprocessConfig = {
-      ...working.preprocessConfig,
-      winsorizeIqr:
-        typeof args.winsorizeIqr === 'boolean'
-          ? args.winsorizeIqr
-          : working.preprocessConfig.winsorizeIqr,
-      imputeMethod:
-        typeof args.imputeMethod === 'string' &&
-        ['median', 'mean', 'mode', 'drop_rows'].includes(args.imputeMethod)
-          ? (args.imputeMethod as PreprocessConfig['imputeMethod'])
-          : working.preprocessConfig.imputeMethod,
-      targetCol: working.targetCol,
-    };
-    const res = runPreprocessing(working.rows, working.columns, cfg);
-    const candidateFeats = getNumericCandidateFeatures(
-      res.cleanedRows,
-      res.cleanedColumns,
-      working.targetCol
-    );
-    working.preprocessConfig = cfg;
-    working.preprocessResult = res;
-    working.modelConfig = {
-      ...working.modelConfig,
-      selectedFeatures: candidateFeats,
-    };
-    patch.preprocessConfig = cfg;
-    patch.preprocessResult = res;
-    patch.modelConfig = working.modelConfig;
-
-    return {
-      observation: `清洗完成：${res.beforeAudit.rowCount}×${res.beforeAudit.columnCount} → ${res.afterAudit.rowCount}×${res.afterAudit.columnCount}，缺失值 ${res.beforeAudit.totalMissingCells} → ${res.afterAudit.totalMissingCells}，重复行 ${res.beforeAudit.duplicateRowCount} → ${res.afterAudit.duplicateRowCount}，可用建模特征 ${candidateFeats.length} 个。`,
-      patch,
-      stage: 'preprocess',
-      snapshotForNext: working,
-    };
-  }
-
-  if (toolName === 'run_eda') {
-    const { rows, cols } = getWorkingRowsAndCols(working);
-    const eda = runEda(rows, cols, working.targetCol, working.taskType);
-    working.edaReport = eda;
-    patch.edaReport = eda;
-    const focusFeature =
-      typeof args.focusFeature === 'string' && eda.distributions[args.focusFeature]
-        ? args.focusFeature
-        : eda.rankedAssociations[0]?.feature;
-    if (focusFeature) patch.selectedEdaFeature = focusFeature;
-
-    const top3 = eda.rankedAssociations
-      .slice(0, 3)
-      .map((a) => `${a.feature}(|r|=${a.score.toFixed(3)})`)
-      .join('、');
-    return {
-      observation: `EDA 完成：识别高共线性特征对（|r|≥0.60）共 ${eda.collinearityPairs.length} 对；与「${eda.targetCol}」关联最强 Top-3：${top3}。`,
-      patch,
-      stage: 'eda',
-      snapshotForNext: working,
-    };
-  }
-
-  if (toolName === 'select_top_features') {
-    const k = Math.max(2, Math.min(20, Number(args.topK ?? 8)));
-    let ranked: string[] = [];
-    if (working.explainReport) {
-      ranked = working.explainReport.globalImportances.map((g) => g.feature);
-    } else if (working.edaReport) {
-      ranked = working.edaReport.rankedAssociations.map((a) => a.feature);
-    } else {
-      const { rows, cols } = getWorkingRowsAndCols(working);
-      const eda = runEda(rows, cols, working.targetCol, working.taskType);
-      working.edaReport = eda;
-      patch.edaReport = eda;
-      ranked = eda.rankedAssociations.map((a) => a.feature);
+  if (toolName === 'run_smart_clean') {
+    const beforeScore = active.audit.scores.overall;
+    const { snapshots, executedSteps } = runSmartCleanPipeline(active);
+    if (executedSteps.length === 0) {
+      return {
+        observation: `当前数据集已达到洁净状态（综合质量分 ${beforeScore}/100），无需额外清洗。`,
+        nextHistory: history,
+        nextCursor: cursor,
+        targetView: 'diagnosis',
+      };
     }
-    const topList = ranked.slice(0, k);
-    working.modelConfig = {
-      ...working.modelConfig,
-      selectedFeatures: topList,
-    };
-    patch.modelConfig = working.modelConfig;
+    const mergedHist = [...baseHist, ...snapshots];
+    const finalSnap = mergedHist[mergedHist.length - 1];
+    const totalCells = executedSteps.reduce((acc, s) => acc + s.cellsChanged, 0);
+    const totalRowsDel = executedSteps.reduce((acc, s) => acc + s.rowsRemoved, 0);
     return {
-      observation: `已筛选 Top-${topList.length} 特征：[${topList.join(', ')}]。`,
-      patch,
-      stage: 'modeling',
-      snapshotForNext: working,
+      observation: `一键智能清洗完成！共串联执行 ${executedSteps.length} 个算子（修正单元格 ${totalCells} 处，剔除重复行 ${totalRowsDel} 条，移除常数列 ${executedSteps.reduce((a, s) => a + s.colsRemoved, 0)} 个），综合质量分由 ${beforeScore} 提升至 ${finalSnap.audit.scores.overall} (+${finalSnap.audit.scores.overall - beforeScore})。`,
+      nextHistory: mergedHist,
+      nextCursor: mergedHist.length - 1,
+      targetView: 'table',
     };
   }
 
-  if (toolName === 'train_and_compare_models') {
-    const { rows, cols } = getWorkingRowsAndCols(working);
-    let selected = working.modelConfig.selectedFeatures;
-    if (selected.length === 0) {
-      selected = getNumericCandidateFeatures(rows, cols, working.targetCol);
-    }
-    if (typeof args.useTopK === 'number' && args.useTopK > 0) {
-      if (working.explainReport) {
-        selected = working.explainReport.globalImportances
-          .slice(0, args.useTopK)
-          .map((g) => g.feature);
-      } else if (working.edaReport) {
-        selected = working.edaReport.rankedAssociations
-          .slice(0, args.useTopK)
-          .map((a) => a.feature);
-      } else {
-        selected = selected.slice(0, args.useTopK);
-      }
-    }
-
-    const cfg: ModelConfig = {
-      ...working.modelConfig,
-      targetCol: working.targetCol,
-      taskType: working.taskType,
-      selectedFeatures: selected,
-    };
-    const bundle = trainAndBenchmarkModels(rows, cfg);
-    working.modelConfig = cfg;
-    working.trainedBundle = bundle;
-    patch.modelConfig = cfg;
-    patch.trainedBundle = bundle;
-
-    const winner = bundle.benchmarks[0];
-    const summary =
-      bundle.config.taskType === 'classification'
-        ? `CV AUC = ${winner.cvPrimaryMean.toFixed(4)} ± ${winner.cvPrimaryStd.toFixed(4)}，独立测试集 AUC = ${winner.testClassification!.rocAuc.toFixed(4)}，灵敏度 = ${winner.testClassification!.sensitivity.toFixed(4)}，Brier = ${winner.testClassification!.brierScore.toFixed(4)}`
-        : `CV R² = ${winner.cvPrimaryMean.toFixed(4)} ± ${winner.cvPrimaryStd.toFixed(4)}，独立测试集 R² = ${winner.testRegression!.r2.toFixed(4)}，RMSE = ${winner.testRegression!.rmse.toFixed(2)}`;
-
+  let res;
+  if (toolName === 'normalize_headers') {
+    res = normalizeHeaders(active.rows, active.columns);
+  } else if (toolName === 'standardize_text_and_nulls') {
+    res = standardizeTextAndNulls(active.rows, active.columns);
+  } else if (toolName === 'extract_numeric_units') {
+    res = extractNumericUnits(active.rows, active.columns);
+  } else if (toolName === 'standardize_dates') {
+    const deriveYear = args.deriveYear === true || args.deriveYear === 'true';
+    res = standardizeDates(active.rows, active.columns, deriveYear);
+  } else if (toolName === 'remove_duplicates') {
+    res = removeDuplicates(active.rows, active.columns);
+  } else if (toolName === 'drop_redundant_columns') {
+    const dropId = args.dropId === true || args.dropId === 'true';
+    res = dropRedundantColumns(active.rows, active.columns, { dropConstant: true, dropId });
+  } else if (toolName === 'impute_missing') {
+    const strat = String(args.strategy ?? 'median');
+    const validStrat = ['median', 'mean', 'mode', 'drop_rows'].includes(strat)
+      ? (strat as 'median' | 'mean' | 'mode' | 'drop_rows')
+      : 'median';
+    res = imputeMissing(active.rows, active.columns, validStrat);
+  } else if (toolName === 'handle_outliers') {
+    const meth = String(args.method ?? 'iqr_winsorize');
+    const validMeth = ['iqr_winsorize', 'zscore_clip', 'remove_rows'].includes(meth)
+      ? (meth as 'iqr_winsorize' | 'zscore_clip' | 'remove_rows')
+      : 'iqr_winsorize';
+    res = handleOutliers(active.rows, active.columns, validMeth);
+  } else {
+    // fallback: generate python code view
+    const scriptLen = generatePandasScript(datasetName, active.steps).length;
     return {
-      observation: `完成 ${bundle.benchmarks.length} 个模型 5 折交叉验证对比（训练集 ${bundle.trainTarget.length} / 测试集 ${bundle.testTarget.length}，纳入 ${bundle.featureNames.length} 个特征）。CV 胜出模型：${bundle.winnerDisplayName}（${summary}）。`,
-      patch,
-      stage: 'modeling',
-      snapshotForNext: working,
+      observation: `已刷新 Python pandas 清洗脚本（共 ${scriptLen} 字符），可在「流水线与代码」视图一键复制或下载。`,
+      nextHistory: history,
+      nextCursor: cursor,
+      targetView: 'pipeline',
     };
   }
 
-  if (toolName === 'evaluate_and_explain') {
-    if (!working.trainedBundle) {
-      const { rows, cols } = getWorkingRowsAndCols(working);
-      const selected =
-        working.modelConfig.selectedFeatures.length > 0
-          ? working.modelConfig.selectedFeatures
-          : getNumericCandidateFeatures(rows, cols, working.targetCol);
-      const bundle = trainAndBenchmarkModels(rows, {
-        ...working.modelConfig,
-        selectedFeatures: selected,
-      });
-      working.trainedBundle = bundle;
-      patch.trainedBundle = bundle;
-    }
-
-    const exp = runExplainability(working.trainedBundle!, 8);
-    working.explainReport = exp;
-    patch.explainReport = exp;
-
-    const focus = String(args.caseFocus ?? 'high_risk');
-    const chosenIdx =
-      focus === 'low_risk' ? exp.featuredLowRiskIndex : exp.featuredHighRiskIndex;
-    patch.selectedSampleIndex = chosenIdx;
-
-    const chosenCase = exp.sampleExplanations.find((s) => s.sampleIndex === chosenIdx);
-    const maxErr = Math.max(...exp.sampleExplanations.map((s) => s.additivityError));
-    const top3 = exp.topKFeatures.slice(0, 3).join(', ');
-    return {
-      observation: `完成全局与局部可解释分析：Top-${exp.topKFeatures.length} 特征（前3：${top3}）累计贡献度 ${exp.topKCumulativeSharePct}%；局部归因严格满足加性闭合（最大误差 ${maxErr.toExponential(2)}）；${
-        chosenCase
-          ? `样本 #${chosenCase.sampleIndex} 预测值 ${chosenCase.predictedValue.toFixed(4)}（基准 ${chosenCase.baseValue.toFixed(4)}），首要驱动特征为 ${chosenCase.contributions[0]?.feature}`
-          : ''
-      }。`,
-      patch,
-      stage: 'explain',
-      snapshotForNext: working,
-    };
-  }
-
-  if (toolName === 'export_report') {
-    const md = buildMarkdownReport({
-      datasetName: working.datasetName,
-      preprocess: working.preprocessResult,
-      eda: working.edaReport,
-      bundle: working.trainedBundle,
-      explain: working.explainReport,
-    });
-    patch.exportedMarkdown = md;
-    return {
-      observation: `已生成完整 Markdown 分析报告（共 ${md.length} 字符），可直接预览或一键下载。`,
-      patch,
-      snapshotForNext: working,
-    };
-  }
-
+  const nextSnap = applyStepToSnapshot(active, res);
+  const nextHist = [...baseHist, nextSnap];
   return {
-    observation: `未知工具 ${toolName}，已跳过。`,
-    patch,
-    snapshotForNext: working,
+    observation: `${res.record.summary} 质量分：${active.audit.scores.overall} → ${nextSnap.audit.scores.overall}。`,
+    nextHistory: nextHist,
+    nextCursor: nextHist.length - 1,
+    targetView: res.record.cellsChanged > 0 ? 'table' : 'diagnosis',
   };
 }
 
-interface PlannedStep {
+interface PlanItem {
   toolName: string;
   args: Record<string, unknown>;
 }
 
-function planWithBuiltinRules(
-  userQuery: string,
-  snapshot: WorkspaceSnapshot
-): { thought: string; plan: PlannedStep[] } {
-  const q = userQuery.toLowerCase();
-  const plan: PlannedStep[] = [];
-  const wantsSwitchHouse = q.includes('房价') || q.includes('house');
-  const wantsSwitchAki = q.includes('aki') || q.includes('肾损伤') || q.includes('临床');
+function planWithRules(query: string): { thought: string; plan: PlanItem[]; preferredView?: ViewTab } {
+  const q = query.toLowerCase();
 
-  if (wantsSwitchHouse && snapshot.datasetId !== 'house') {
-    plan.push({ toolName: 'load_dataset', args: { datasetId: 'house' } });
-  } else if (wantsSwitchAki && snapshot.datasetId !== 'aki') {
-    plan.push({ toolName: 'load_dataset', args: { datasetId: 'aki' } });
-  }
-
-  const wantsFull =
-    q.includes('全流程') ||
-    q.includes('一键') ||
-    q.includes('完整') ||
-    q.includes('从头') ||
-    q.includes('全部');
-  const wantsPre = q.includes('预处理') || q.includes('清洗') || q.includes('缺失') || q.includes('异常值') || q.includes('审计');
-  const wantsEda = q.includes('eda') || q.includes('探索') || q.includes('相关') || q.includes('共线性') || q.includes('分布');
-  const topKMatch = userQuery.match(/top[-\s]?(\d+)/i) || userQuery.match(/前\s*(\d+)\s*个?特征/);
-  const wantsTopK = Boolean(topKMatch) || q.includes('特征筛选') || q.includes('约简') || q.includes('精简');
-  const topKVal = topKMatch ? Number(topKMatch[1]) : 8;
-  const wantsModel =
-    q.includes('建模') ||
-    q.includes('训练') ||
-    q.includes('模型') ||
-    q.includes('auc') ||
-    q.includes('对比') ||
-    q.includes('预测');
-  const wantsExplain =
-    q.includes('解释') ||
-    q.includes('shap') ||
-    q.includes('瀑布') ||
-    q.includes('重要度') ||
-    q.includes('归因') ||
-    q.includes('高风险') ||
-    q.includes('低风险');
-  const wantsReport = q.includes('报告') || q.includes('导出') || q.includes('总结');
-
-  if (wantsFull) {
-    plan.push({ toolName: 'audit_and_preprocess', args: {} });
-    plan.push({ toolName: 'run_eda', args: {} });
-    plan.push({ toolName: 'train_and_compare_models', args: {} });
-    plan.push({ toolName: 'evaluate_and_explain', args: { caseFocus: 'high_risk' } });
+  if (q.includes('撤销') || q.includes('回退') || q.includes('undo')) {
     return {
-      thought: '用户请求端到端全流程分析，依次编排「数据清洗审计 → EDA探索 → 零泄漏5折CV多模型对比 → 全局与个体局部归因」四阶段工具链。',
-      plan,
+      thought: '识别撤销请求，将历史快照指针回退一步并保持其余状态可重做。',
+      plan: [{ toolName: 'undo_last_step', args: {} }],
+      preferredView: 'pipeline',
     };
   }
 
-  if (wantsPre) {
-    plan.push({
-      toolName: 'audit_and_preprocess',
-      args: { winsorizeIqr: q.includes('截尾') || q.includes('异常') || snapshot.preprocessConfig.winsorizeIqr },
-    });
+  if (q.includes('代码') || q.includes('python') || q.includes('pandas') || q.includes('脚本')) {
+    return {
+      thought: '用户希望查看可复现的 Python pandas 清洗脚本，切换至代码与流水线视图。',
+      plan: [{ toolName: 'show_python_script', args: {} }],
+      preferredView: 'pipeline',
+    };
   }
-  if (wantsEda) {
-    plan.push({ toolName: 'run_eda', args: {} });
+
+  if (
+    (q.includes('诊断') || q.includes('审计') || q.includes('检查') || q.includes('有什么问题')) &&
+    !q.includes('修复') &&
+    !q.includes('清洗')
+  ) {
+    return {
+      thought: '执行全表 5 维质量扫描，定位缺失、伪缺失、单位混入、日期与异常值问题。',
+      plan: [{ toolName: 'diagnose_quality', args: {} }],
+      preferredView: 'diagnosis',
+    };
   }
-  if (wantsTopK) {
-    if (!snapshot.explainReport && !snapshot.edaReport) {
-      plan.push({ toolName: 'run_eda', args: {} });
-    }
-    plan.push({ toolName: 'select_top_features', args: { topK: topKVal } });
-    plan.push({ toolName: 'train_and_compare_models', args: { useTopK: topKVal } });
-    plan.push({ toolName: 'evaluate_and_explain', args: { caseFocus: 'high_risk' } });
-  } else if (wantsModel || wantsExplain) {
-    if (!snapshot.preprocessResult) {
-      plan.push({ toolName: 'audit_and_preprocess', args: {} });
-    }
-    if (wantsModel || !snapshot.trainedBundle) {
-      plan.push({ toolName: 'train_and_compare_models', args: {} });
-    }
-    if (wantsExplain) {
-      plan.push({
-        toolName: 'evaluate_and_explain',
-        args: { caseFocus: q.includes('低风险') ? 'low_risk' : 'high_risk' },
-      });
-    }
+
+  if (q.includes('一键') || q.includes('智能清洗') || q.includes('全部清洗') || q.includes('全套')) {
+    return {
+      thought: '用户请求一键全流程清洗，将按依赖顺序自动执行表头→文本/伪缺失→单位→日期→去重→删常数列→填补→IQR截尾。',
+      plan: [{ toolName: 'run_smart_clean', args: {} }],
+      preferredView: 'table',
+    };
   }
-  if (wantsReport) {
-    if (!snapshot.trainedBundle) {
-      plan.push({ toolName: 'audit_and_preprocess', args: {} });
-      plan.push({ toolName: 'run_eda', args: {} });
-      plan.push({ toolName: 'train_and_compare_models', args: {} });
-      plan.push({ toolName: 'evaluate_and_explain', args: { caseFocus: 'high_risk' } });
-    }
-    plan.push({ toolName: 'export_report', args: {} });
+
+  const plan: PlanItem[] = [];
+  if (q.includes('表头') || q.includes('列名') || q.includes('拼写')) {
+    plan.push({ toolName: 'normalize_headers', args: {} });
+  }
+  if (q.includes('空格') || q.includes('大小写') || q.includes('伪缺失') || q.includes('na')) {
+    plan.push({ toolName: 'standardize_text_and_nulls', args: {} });
+  }
+  if (q.includes('单位') || q.includes('千分位') || q.includes('mg') || q.includes('转数值') || q.includes('数字')) {
+    plan.push({ toolName: 'extract_numeric_units', args: {} });
+  }
+  if (q.includes('日期') || q.includes('时间')) {
+    plan.push({ toolName: 'standardize_dates', args: { deriveYear: q.includes('年份') } });
+  }
+  if (q.includes('重复') || q.includes('去重')) {
+    plan.push({ toolName: 'remove_duplicates', args: {} });
+  }
+  if (q.includes('常数') || q.includes('冗余') || q.includes('id列')) {
+    plan.push({ toolName: 'drop_redundant_columns', args: { dropId: q.includes('id') } });
+  }
+  if (q.includes('缺失') || q.includes('填补') || q.includes('填充') || q.includes('均值') || q.includes('中位数')) {
+    const strategy = q.includes('均值')
+      ? 'mean'
+      : q.includes('众数')
+      ? 'mode'
+      : q.includes('删行') || q.includes('删除含缺失')
+      ? 'drop_rows'
+      : 'median';
+    plan.push({ toolName: 'impute_missing', args: { strategy } });
+  }
+  if (q.includes('异常') || q.includes('离群') || q.includes('截尾') || q.includes('iqr') || q.includes('负值')) {
+    const method = q.includes('3σ') || q.includes('zscore')
+      ? 'zscore_clip'
+      : q.includes('删行')
+      ? 'remove_rows'
+      : 'iqr_winsorize';
+    plan.push({ toolName: 'handle_outliers', args: { method } });
   }
 
   if (plan.length === 0) {
-    // Fallback intelligent status/next-step guidance
-    if (!snapshot.preprocessResult) {
-      plan.push({ toolName: 'audit_and_preprocess', args: {} });
-    } else if (!snapshot.edaReport) {
-      plan.push({ toolName: 'run_eda', args: {} });
-    } else if (!snapshot.trainedBundle) {
-      plan.push({ toolName: 'train_and_compare_models', args: {} });
-    } else {
-      plan.push({ toolName: 'evaluate_and_explain', args: { caseFocus: 'high_risk' } });
-    }
+    plan.push({ toolName: 'run_smart_clean', args: {} });
     return {
-      thought: '已解析当前工作区进度，自动推进下一个待执行的数据分析流水线阶段。',
+      thought: '未匹配到单一窄算子，默认执行智能全套清洗并汇总前后质量分变化。',
       plan,
+      preferredView: 'table',
     };
   }
 
   return {
-    thought: `识别用户意图涉及 ${plan.map((p) => p.toolName).join(' → ')}，已生成最小精确工具执行链。`,
+    thought: `精准识别清洗意图，编排工具链：${plan.map((p) => p.toolName).join(' → ')}。`,
     plan,
   };
 }
 
-function summarizeBuiltinReply(
-  toolCalls: ToolCallRecord[],
-  finalSnapshot: WorkspaceSnapshot
-): string {
-  const obsLines = toolCalls.map((tc, idx) => `${idx + 1}. **${tc.toolName}**：${tc.observation}`);
-  const conclusionParts: string[] = [];
-
-  if (finalSnapshot.trainedBundle) {
-    const win = finalSnapshot.trainedBundle.benchmarks[0];
-    if (win.testClassification) {
-      conclusionParts.push(
-        `当前 CV 冠军模型为 **${win.displayName}**（5 折 CV AUC = ${win.cvPrimaryMean.toFixed(4)}，测试集 AUC = ${win.testClassification.rocAuc.toFixed(4)}，灵敏度 = ${win.testClassification.sensitivity.toFixed(4)}）。`
-      );
-    } else if (win.testRegression) {
-      conclusionParts.push(
-        `当前 CV 冠军模型为 **${win.displayName}**（5 折 CV R² = ${win.cvPrimaryMean.toFixed(4)}，测试集 R² = ${win.testRegression.r2.toFixed(4)}，RMSE = ${win.testRegression.rmse.toFixed(2)}）。`
-      );
-    }
-  }
-  if (finalSnapshot.explainReport) {
-    conclusionParts.push(
-      `核心特征 Top-${finalSnapshot.explainReport.topKFeatures.length}（\`${finalSnapshot.explainReport.topKFeatures.slice(0, 4).join(', ')}...\`）累计贡献 ${finalSnapshot.explainReport.topKCumulativeSharePct}% 预测归因，右侧可交互切换个案瀑布图。`
-    );
-  }
-
-  return [
-    '已完成本轮数据分析与工具调度：',
-    '',
-    ...obsLines,
-    ...(conclusionParts.length > 0 ? ['', `**核心结论**：${conclusionParts.join(' ')}`] : []),
-  ].join('\n');
-}
-
-export async function runAgentTurn(params: {
+export async function runCleanAgentTurn(params: {
   userQuery: string;
-  snapshot: WorkspaceSnapshot;
+  history: HistorySnapshot[];
+  cursor: number;
+  datasetName: string;
   llmSettings: LlmSettings;
-  onDatasetSwitch?: (datasetId: string) => WorkspaceSnapshot | null;
-}): Promise<AgentTurnResult> {
-  const { userQuery, snapshot, llmSettings, onDatasetSwitch } = params;
+}): Promise<AgentRunResult> {
+  const { userQuery, history, cursor, datasetName, llmSettings } = params;
+  const activeAudit = history[cursor].audit;
 
-  // Builtin deterministic planning & execution
-  let thought = '';
-  let plan: PlannedStep[] = [];
   let mode: 'builtin' | 'llm' = 'builtin';
+  let thought = '';
+  let plan: PlanItem[] = [];
+  let preferredView: ViewTab | undefined;
   let llmCustomReply: string | null = null;
 
   if (llmSettings.enabled && llmSettings.apiKey.trim() && llmSettings.baseUrl.trim()) {
     try {
       const endpoint = llmSettings.baseUrl.replace(/\/+$/, '') + '/chat/completions';
-      const sysPrompt = `你是专业的数据科学智能体 DataPilot AI。当前数据集为「${snapshot.datasetName}」（${snapshot.rows.length}行×${snapshot.columns.length}列，目标列=${snapshot.targetCol}，任务=${snapshot.taskType}）。请根据用户问题决定调用哪些分析工具，并用简明中文汇报关键发现。`;
+      const issueDesc = activeAudit.issues.map((i) => `- ${i.title}`).join('\n') || '无明显缺陷';
+      const sysPrompt = `你是专业数据清洗智能体 CleanPilot AI。当前数据集「${datasetName}」(${activeAudit.rowCount}×${activeAudit.columnCount})，综合质量分 ${activeAudit.scores.overall}/100。\n当前诊断问题：\n${issueDesc}\n请调用合适工具完成清洗，并用简明中文汇报。`;
       const resp = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -480,18 +277,17 @@ export async function runAgentTurn(params: {
             { role: 'system', content: sysPrompt },
             { role: 'user', content: userQuery },
           ],
-          tools: AGENT_TOOLS,
+          tools: CLEANING_TOOLS,
           tool_choice: 'auto',
-          temperature: 0.2,
+          temperature: 0.15,
         }),
       });
-
       if (resp.ok) {
         const data = await resp.json();
         const choice = data?.choices?.[0]?.message;
         if (choice?.tool_calls && Array.isArray(choice.tool_calls) && choice.tool_calls.length > 0) {
           mode = 'llm';
-          thought = `外部大模型 (${llmSettings.model}) 已规划 ${choice.tool_calls.length} 个工具调用步骤。`;
+          thought = `外部大模型 (${llmSettings.model}) 规划了 ${choice.tool_calls.length} 步清洗工具调用。`;
           for (const tc of choice.tool_calls) {
             let parsedArgs: Record<string, unknown> = {};
             try {
@@ -499,58 +295,53 @@ export async function runAgentTurn(params: {
             } catch {
               parsedArgs = {};
             }
-            plan.push({
-              toolName: tc.function?.name ?? 'run_eda',
-              args: parsedArgs,
-            });
+            plan.push({ toolName: tc.function?.name ?? 'diagnose_quality', args: parsedArgs });
           }
         } else if (choice?.content) {
           mode = 'llm';
-          thought = `外部大模型 (${llmSettings.model}) 直接给出了方法论解答，并同步校验工作区状态。`;
+          thought = `外部大模型 (${llmSettings.model}) 直接回复了清洗建议。`;
           llmCustomReply = String(choice.content);
         }
       }
     } catch {
-      // Graceful fallback to builtin engine
       mode = 'builtin';
     }
   }
 
   if (plan.length === 0 && !llmCustomReply) {
-    const builtin = planWithBuiltinRules(userQuery, snapshot);
-    thought = builtin.thought;
-    plan = builtin.plan;
+    const ruled = planWithRules(userQuery);
+    thought = ruled.thought;
+    plan = ruled.plan;
+    preferredView = ruled.preferredView;
   }
 
+  let curHistory = history;
+  let curCursor = cursor;
+  let finalView: ViewTab | undefined = preferredView;
   const toolCalls: ToolCallRecord[] = [];
-  const mergedPatch: AgentTurnResult['updatedState'] = {};
-  let currentSnap = snapshot;
-  let lastStage: StageId | undefined;
 
   for (let i = 0; i < plan.length; i++) {
     const step = plan[i];
     const t0 = performance.now();
-    const res = executeToolAction(step.toolName, step.args, currentSnap, onDatasetSwitch);
+    const res = executeSingleCleanTool(step.toolName, step.args, curHistory, curCursor, datasetName);
     const dur = Math.max(1, Math.round(performance.now() - t0));
-    currentSnap = res.snapshotForNext;
-    Object.assign(mergedPatch, res.patch);
-    if (res.stage) lastStage = res.stage;
+    curHistory = res.nextHistory;
+    curCursor = res.nextCursor;
+    if (res.targetView && !preferredView) finalView = res.targetView;
 
     toolCalls.push({
       id: `tc-${Date.now()}-${i}`,
       toolName: step.toolName,
       argsSummary: JSON.stringify(step.args),
-      status: 'done',
       observation: res.observation,
       durationMs: dur,
     });
   }
 
-  // If LLM called tools, optionally let LLM synthesize final insights with observations
   if (mode === 'llm' && toolCalls.length > 0 && llmSettings.apiKey.trim()) {
     try {
       const endpoint = llmSettings.baseUrl.replace(/\/+$/, '') + '/chat/completions';
-      const obsSummary = toolCalls.map((t) => `[${t.toolName}] ${t.observation}`).join('\n');
+      const obsText = toolCalls.map((t) => `[${t.toolName}] ${t.observation}`).join('\n');
       const resp2 = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -560,37 +351,41 @@ export async function runAgentTurn(params: {
         body: JSON.stringify({
           model: llmSettings.model || 'deepseek-chat',
           messages: [
-            {
-              role: 'system',
-              content:
-                '请基于以下工具真实返回的数据分析结果，向用户输出清晰简洁、不编造数字的中文总结（不超过220字）。',
-            },
-            {
-              role: 'user',
-              content: `用户问题：${userQuery}\n\n工具观测结果：\n${obsSummary}`,
-            },
+            { role: 'system', content: '请基于工具真实返回的清洗观测结果，用简洁克制的中文向用户汇总变更与质量分变化（180字以内，禁止编造数字）。' },
+            { role: 'user', content: `用户请求：${userQuery}\n\n执行结果：\n${obsText}` },
           ],
-          temperature: 0.2,
+          temperature: 0.15,
         }),
       });
       if (resp2.ok) {
-        const data2 = await resp2.json();
-        const txt = data2?.choices?.[0]?.message?.content;
-        if (txt) llmCustomReply = String(txt);
+        const d2 = await resp2.json();
+        if (d2?.choices?.[0]?.message?.content) {
+          llmCustomReply = String(d2.choices[0].message.content);
+        }
       }
     } catch {
-      // Keep builtin summary if second pass fails
+      // keep builtin summary
     }
   }
 
-  const replyText = llmCustomReply ?? summarizeBuiltinReply(toolCalls, currentSnap);
+  const finalSnap = curHistory[curCursor];
+  const replyText =
+    llmCustomReply ??
+    [
+      '已完成数据清洗调度：',
+      '',
+      ...toolCalls.map((t, idx) => `${idx + 1}. **${t.toolName}**：${t.observation}`),
+      '',
+      `**当前数据集状态**：${finalSnap.audit.rowCount} 行 × ${finalSnap.audit.columnCount} 列，综合质量分 **${finalSnap.audit.scores.overall}/100**（剩余待处理问题 ${finalSnap.audit.issues.length} 项）。`,
+    ].join('\n');
 
   return {
     replyText,
     thought,
     toolCalls,
-    nextStage: lastStage,
+    nextHistory: curHistory,
+    nextCursor: curCursor,
+    targetView: finalView,
     mode,
-    updatedState: mergedPatch,
   };
 }
