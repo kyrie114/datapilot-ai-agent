@@ -1,14 +1,22 @@
 import { useMemo, useState } from 'react';
 import type * as echarts from 'echarts';
 import {
+  Activity,
+  AlertCircle,
   Check,
   Copy,
   Download,
   FileCode2,
+  FileSpreadsheet,
+  FileText,
+  Filter,
+  Gauge,
+  Layers,
   RotateCcw,
   Sparkles,
   Wrench,
 } from 'lucide-react';
+import type { PlannedOperator } from '../agent/machine';
 import {
   parsePureNumber,
   parseUnitOrFormattedNumber,
@@ -18,15 +26,14 @@ import { generatePandasScript } from '../engine/codegen';
 import type { HistorySnapshot } from '../engine/types';
 import { EChartBox } from './EChartBox';
 
-// ==================== View 1: Quality Diagnosis ====================
+// ==================== View 1: Quality Diagnosis & Visual Data ====================
 export function DiagnosisView(props: {
-  datasetName: string;
   initialSnapshot: HistorySnapshot;
   currentSnapshot: HistorySnapshot;
-  onRunIssueFix: (toolName: string, args: Record<string, unknown>) => void;
-  onRunSmartClean: () => void;
+  isBusy: boolean;
+  onRunSingleOperator: (op: PlannedOperator) => void;
 }) {
-  const { datasetName, initialSnapshot, currentSnapshot, onRunIssueFix, onRunSmartClean } = props;
+  const { initialSnapshot, currentSnapshot, isBusy, onRunSingleOperator } = props;
   const before = initialSnapshot.audit;
   const cur = currentSnapshot.audit;
 
@@ -43,30 +50,24 @@ export function DiagnosisView(props: {
   );
   const [selectedCol, setSelectedCol] = useState<string>(numericCols[0] ?? '');
   const activeCol = numericCols.includes(selectedCol) ? selectedCol : (numericCols[0] ?? '');
-
   const scoreDelta = cur.scores.overall - before.scores.overall;
 
-  const radarBarOption: echarts.EChartsCoreOption = {
+  const barOption: echarts.EChartsCoreOption = {
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    legend: { bottom: 2, data: ['清洗前', '当前状态'] },
-    grid: { left: 48, right: 20, top: 20, bottom: 64 },
+    grid: { left: 40, right: 16, top: 18, bottom: 32 },
     xAxis: {
       type: 'category',
-      data: ['完整性', '唯一性', '一致性', '有效性', '规范性'],
+      data: ['C1', 'C2', 'C3', 'C4', 'C5'],
     },
     yAxis: {
       type: 'value',
-      name: '质量评分',
-      nameLocation: 'middle',
-      nameGap: 34,
       min: 0,
       max: 100,
     },
     series: [
       {
-        name: '清洗前',
         type: 'bar',
-        barGap: '18%',
+        barGap: '16%',
         itemStyle: { color: '#cbd5e1', borderRadius: [4, 4, 0, 0] },
         data: [
           before.scores.completeness,
@@ -77,9 +78,8 @@ export function DiagnosisView(props: {
         ],
       },
       {
-        name: '当前状态',
         type: 'bar',
-        itemStyle: { color: '#2563eb', borderRadius: [4, 4, 0, 0] },
+        itemStyle: { color: '#0f172a', borderRadius: [4, 4, 0, 0] },
         data: [
           cur.scores.completeness,
           cur.scores.uniqueness,
@@ -91,7 +91,6 @@ export function DiagnosisView(props: {
     ],
   };
 
-  // Column distribution before vs after (or defect breakdown if no continuous column selected)
   const distOption: echarts.EChartsCoreOption = useMemo(() => {
     if (!activeCol) return {};
     const extractNums = (rows: typeof currentSnapshot.rows, col: string) => {
@@ -104,11 +103,9 @@ export function DiagnosisView(props: {
     };
 
     const curVals = extractNums(currentSnapshot.rows, activeCol);
-    // Find matching column name in initialSnapshot if renamed
-    const origCol =
-      initialSnapshot.columns.includes(activeCol)
-        ? activeCol
-        : initialSnapshot.columns.find((c) => suggestNormalizedHeader(c) === activeCol) ?? activeCol;
+    const origCol = initialSnapshot.columns.includes(activeCol)
+      ? activeCol
+      : initialSnapshot.columns.find((c) => suggestNormalizedHeader(c) === activeCol) ?? activeCol;
     const beforeVals = extractNums(initialSnapshot.rows, origCol);
     const allVals = [...curVals, ...beforeVals];
     if (allVals.length === 0) return {};
@@ -122,8 +119,7 @@ export function DiagnosisView(props: {
     const cAfter = new Array<number>(bins).fill(0);
 
     for (let b = 0; b < bins; b++) {
-      const lo = minV + b * step;
-      labels.push(`${lo.toFixed(1)}`);
+      labels.push(`${(minV + b * step).toFixed(1)}`);
     }
     const fillHist = (arr: number[], target: number[]) => {
       for (const v of arr) {
@@ -138,30 +134,16 @@ export function DiagnosisView(props: {
 
     return {
       tooltip: { trigger: 'axis' },
-      legend: { bottom: 2, data: ['清洗前分布', '当前分布'] },
-      grid: { left: 48, right: 20, top: 20, bottom: 64 },
-      xAxis: {
-        type: 'category',
-        name: `${activeCol} 区间下界`,
-        nameLocation: 'middle',
-        nameGap: 24,
-        data: labels,
-      },
-      yAxis: {
-        type: 'value',
-        name: '样本数',
-        nameLocation: 'middle',
-        nameGap: 34,
-      },
+      grid: { left: 42, right: 16, top: 18, bottom: 32 },
+      xAxis: { type: 'category', data: labels },
+      yAxis: { type: 'value' },
       series: [
         {
-          name: '清洗前分布',
           type: 'bar',
-          itemStyle: { color: '#d1d5db', borderRadius: [3, 3, 0, 0] },
+          itemStyle: { color: '#cbd5e1', borderRadius: [3, 3, 0, 0] },
           data: cBefore,
         },
         {
-          name: '当前分布',
           type: 'bar',
           itemStyle: { color: '#059669', borderRadius: [3, 3, 0, 0] },
           data: cAfter,
@@ -172,70 +154,45 @@ export function DiagnosisView(props: {
 
   return (
     <>
-      <div className="stage-top">
-        <div>
-          <h2>数据质量诊断中心</h2>
-          <p className="stage-desc">
-            当前数据集：{datasetName}（{cur.rowCount} 行 × {cur.columnCount} 列，已执行 {currentSnapshot.steps.length} 步清洗）
-          </p>
-        </div>
-        {cur.issues.length > 0 && (
-          <button type="button" className="btn-primary" onClick={onRunSmartClean}>
-            <Sparkles size={14} /> 一键修复全部 {cur.issues.length} 类问题
-          </button>
-        )}
-      </div>
-
-      <div className="metrics-grid tabular-nums">
-        <div className="metric-tile">
-          <div className="metric-label">综合质量评分</div>
-          <div className="metric-val">
-            {cur.scores.overall} / 100
+      <div className="metrics-strip tabular-nums">
+        <div className="metric-card" aria-label={`综合质量评分 ${cur.scores.overall}`}>
+          <Gauge size={20} color="var(--accent-brand)" />
+          <div>
+            <span className="metric-num">{cur.scores.overall}</span>
             {scoreDelta > 0 && <span className="metric-delta">+{scoreDelta}</span>}
           </div>
-          <div className="metric-sub">原始评分 {before.scores.overall}</div>
         </div>
-        <div className="metric-tile">
-          <div className="metric-label">缺失单元格（含伪缺失）</div>
-          <div className="metric-val">{cur.totalMissingCells}</div>
-          <div className="metric-sub">
-            真缺失 {cur.trueMissingCells} · 伪缺失 {cur.pseudoMissingCells}
-          </div>
+        <div className="metric-card" aria-label={`表格规模 ${cur.rowCount}行 ${cur.columnCount}列`}>
+          <Layers size={20} color="var(--ink-secondary)" />
+          <span className="metric-num">
+            {cur.rowCount}×{cur.columnCount}
+          </span>
         </div>
-        <div className="metric-tile">
-          <div className="metric-label">格式与单位污染</div>
-          <div className="metric-val">
-            {cur.unitPollutedCells + cur.mixedDateCells + cur.whitespaceOrCaseCells}
-          </div>
-          <div className="metric-sub">
-            单位 {cur.unitPollutedCells} · 日期 {cur.mixedDateCells} · 文本 {cur.whitespaceOrCaseCells}
-          </div>
+        <div className="metric-card" aria-label={`缺失单元格 ${cur.totalMissingCells}`}>
+          <AlertCircle size={20} color={cur.totalMissingCells > 0 ? 'var(--hue-gate)' : 'var(--hue-success)'} />
+          <span className="metric-num">{cur.totalMissingCells}</span>
         </div>
-        <div className="metric-tile">
-          <div className="metric-label">重复行与离群异常</div>
-          <div className="metric-val">{cur.duplicateRowCount + cur.outlierCells}</div>
-          <div className="metric-sub">
-            重复行 {cur.duplicateRowCount} · IQR离群 {cur.outlierCells}
-          </div>
+        <div className="metric-card" aria-label={`待修复问题 ${cur.issues.length}`}>
+          <Activity size={20} color={cur.issues.length > 0 ? 'var(--hue-error)' : 'var(--hue-success)'} />
+          <span className="metric-num">{cur.issues.length}</span>
         </div>
       </div>
 
       <div className="two-col">
-        <div className="surface-card">
-          <div className="card-head">
-            <h3>五维数据质量评估（清洗前 vs 当前）</h3>
-          </div>
-          <EChartBox option={radarBarOption} height={290} />
+        <div className="surface-card" aria-label="五维质量评分对比柱状图">
+          <EChartBox option={barOption} height={240} />
         </div>
 
-        <div className="surface-card">
-          <div className="card-head">
-            <h3>数值字段清洗前后分布对比</h3>
+        <div className="surface-card" aria-label="数值字段清洗前后分布图">
+          <div className="card-toolbar">
+            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.82rem', fontWeight: 700 }}>
+              {activeCol || '—'}
+            </span>
             {numericCols.length > 0 && (
               <select
-                aria-label="选择分布对比列"
-                className="select-modern"
-                style={{ height: 30, maxWidth: 160 }}
+                aria-label="选择数值字段"
+                className="dataset-select"
+                style={{ height: 30, maxWidth: 150 }}
                 value={activeCol}
                 onChange={(e) => setSelectedCol(e.target.value)}
               >
@@ -247,62 +204,60 @@ export function DiagnosisView(props: {
               </select>
             )}
           </div>
-          {numericCols.length > 0 ? (
-            <EChartBox option={distOption} height={290} />
-          ) : (
-            <p style={{ color: 'var(--text-secondary)' }}>暂无连续数值列可展示分布。</p>
-          )}
+          {numericCols.length > 0 && <EChartBox option={distOption} height={200} />}
         </div>
       </div>
 
-      <div className="surface-card">
-        <div className="card-head">
-          <h3>可执行质量缺陷清单（{cur.issues.length} 项待处理）</h3>
-        </div>
-        {cur.issues.length === 0 ? (
-          <p style={{ margin: 0, color: 'var(--semantic-emerald)', fontWeight: 600 }}>
-            全表已完成清洗与校验，5 维质量评分达到 {cur.scores.overall}/100，可直接导出规范数据或 Python 脚本。
-          </p>
-        ) : (
-          <div className="issue-list">
-            {cur.issues.map((issue) => (
-              <div key={issue.id} className="issue-row">
-                <div className="issue-meta">
-                  <div className="issue-title">
-                    <span className={`severity-dot ${issue.severity}`} />
-                    <span>{issue.title}</span>
-                  </div>
-                  <div className="issue-desc">{issue.description}</div>
-                </div>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  onClick={() => onRunIssueFix(issue.recommendedTool, issue.defaultArgs)}
-                >
-                  <Wrench size={13} /> 修复
-                </button>
+      {cur.issues.length > 0 && (
+        <div className="surface-card" aria-label="检测到的待修复问题列表">
+          {cur.issues.map((issue) => (
+            <div key={issue.id} className="issue-row">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                <span className={`severity-pip ${issue.severity}`} />
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.82rem', fontWeight: 600 }}>
+                  {issue.affectedColumns.slice(0, 3).join(', ')}
+                  {issue.affectedColumns.length > 3 ? ` +${issue.affectedColumns.length - 3}` : ''}
+                </span>
+                <span className="tabular-nums" style={{ color: 'var(--ink-secondary)', fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}>
+                  ({issue.affectedCount})
+                </span>
               </div>
-            ))}
-          </div>
-        )}
-      </div>
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={isBusy}
+                aria-label={`修复 ${issue.recommendedTool}`}
+                onClick={() =>
+                  onRunSingleOperator({
+                    toolName: issue.recommendedTool,
+                    args: issue.defaultArgs,
+                    requiresApproval: ['remove_duplicates', 'drop_redundant_columns', 'handle_outliers'].includes(
+                      issue.recommendedTool
+                    ),
+                    impactPreview: `${issue.affectedCount}`,
+                  })
+                }
+              >
+                <Wrench size={15} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </>
   );
 }
 
-// ==================== View 2: Interactive Table & Cell Diff ====================
+// ==================== View 2: Interactive Diff Table ====================
 export function TableDiffView(props: { snapshot: HistorySnapshot }) {
   const { snapshot } = props;
   const [filterMode, setFilterMode] = useState<'all' | 'changed' | 'missing'>('all');
   const [colSearch, setColSearch] = useState<string>('');
-
   const modSet = useMemo(() => new Set(snapshot.modifiedRowIndices), [snapshot.modifiedRowIndices]);
 
   const visibleCols = useMemo(() => {
     const kw = colSearch.trim().toLowerCase();
-    const list = kw
-      ? snapshot.columns.filter((c) => c.toLowerCase().includes(kw))
-      : snapshot.columns;
+    const list = kw ? snapshot.columns.filter((c) => c.toLowerCase().includes(kw)) : snapshot.columns;
     return list.slice(0, 18);
   }, [colSearch, snapshot.columns]);
 
@@ -322,135 +277,112 @@ export function TableDiffView(props: { snapshot: HistorySnapshot }) {
     return indices;
   }, [filterMode, modSet, snapshot.columns, snapshot.rows]);
 
-  const colTypeMap = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const ca of snapshot.audit.columns) m.set(ca.name, ca.inferredType);
-    return m;
-  }, [snapshot.audit.columns]);
-
   return (
-    <>
-      <div className="stage-top">
-        <div>
-          <h2>数据预览与细胞级变更对照</h2>
-          <p className="stage-desc">
-            绿色高亮单元格展示「原值 → 清洗后新值」精确对照，琥珀高亮标注仍缺失单元格
-          </p>
+    <div className="surface-card">
+      <div className="card-toolbar">
+        <div className="segmented-cluster" role="tablist" aria-label="表格行过滤">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filterMode === 'all'}
+            aria-label={`显示全部 ${snapshot.rows.length} 行`}
+            className={`lang-toggle-pill ${filterMode === 'all' ? 'active' : ''}`}
+            onClick={() => setFilterMode('all')}
+          >
+            {snapshot.rows.length}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filterMode === 'changed'}
+            aria-label={`仅看变更行 ${snapshot.modifiedRowIndices.length} 行`}
+            className={`lang-toggle-pill ${filterMode === 'changed' ? 'active' : ''}`}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+            onClick={() => setFilterMode('changed')}
+          >
+            <Sparkles size={12} /> {snapshot.modifiedRowIndices.length}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filterMode === 'missing'}
+            aria-label="仅看含缺失值行"
+            className={`lang-toggle-pill ${filterMode === 'missing' ? 'active' : ''}`}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+            onClick={() => setFilterMode('missing')}
+          >
+            <Filter size={12} /> ∅
+          </button>
         </div>
+
+        <input
+          aria-label="搜索列名"
+          className="dataset-select"
+          style={{ width: 170 }}
+          value={colSearch}
+          onChange={(e) => setColSearch(e.target.value)}
+          placeholder="col..."
+        />
       </div>
 
-      <div className="surface-card">
-        <div className="table-toolbar" style={{ marginBottom: 12 }}>
-          <div className="segmented-nav">
-            <button
-              type="button"
-              className={`nav-tab ${filterMode === 'all' ? 'active' : ''}`}
-              onClick={() => setFilterMode('all')}
-            >
-              全部样本 ({snapshot.rows.length})
-            </button>
-            <button
-              type="button"
-              className={`nav-tab ${filterMode === 'changed' ? 'active' : ''}`}
-              onClick={() => setFilterMode('changed')}
-            >
-              仅看变更行 ({snapshot.modifiedRowIndices.length})
-            </button>
-            <button
-              type="button"
-              className={`nav-tab ${filterMode === 'missing' ? 'active' : ''}`}
-              onClick={() => setFilterMode('missing')}
-            >
-              仅看缺失行
-            </button>
-          </div>
-
-          <input
-            className="field-input"
-            style={{ width: 210, height: 32 }}
-            value={colSearch}
-            onChange={(e) => setColSearch(e.target.value)}
-            placeholder="筛选列名（前18列预览）..."
-          />
-        </div>
-
-        <div className="table-scroll" style={{ maxHeight: '62vh' }}>
-          <table className="clean-table tabular-nums">
-            <thead>
-              <tr>
-                <th>#</th>
-                {visibleCols.map((col) => (
-                  <th key={col}>
-                    {col}{' '}
-                    <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
-                      ({colTypeMap.get(col) ?? 'col'})
-                    </span>
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {filteredRowIndices.slice(0, 80).map((rowIdx) => {
-                const row = snapshot.rows[rowIdx];
-                return (
-                  <tr key={rowIdx}>
-                    <td style={{ color: 'var(--text-muted)' }}>{rowIdx + 1}</td>
-                    {visibleCols.map((col) => {
-                      const diff = snapshot.cellDiffMap[`${rowIdx}::${col}`];
-                      const val = row[col];
-                      const isNull = val === null || val === undefined || String(val).trim() === '';
-                      if (diff) {
-                        return (
-                          <td key={col} className="cell-diff">
-                            <span className="cell-diff-old">{diff.before}</span>
-                            <span>→ {diff.after}</span>
-                          </td>
-                        );
-                      }
-                      if (isNull) {
-                        return (
-                          <td key={col} className="cell-null">
-                            NULL
-                          </td>
-                        );
-                      }
-                      return <td key={col}>{String(val)}</td>;
-                    })}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-        <p style={{ margin: '10px 0 0', fontSize: 'var(--text-sm)', color: 'var(--text-muted)' }}>
-          当前显示 {Math.min(80, filteredRowIndices.length)} / {filteredRowIndices.length} 行（共 {snapshot.columns.length} 列）。
-        </p>
+      <div className="table-scroll" style={{ maxHeight: '62vh' }}>
+        <table className="clean-table tabular-nums">
+          <thead>
+            <tr>
+              <th>#</th>
+              {visibleCols.map((col) => (
+                <th key={col}>{col}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {filteredRowIndices.slice(0, 80).map((rowIdx) => {
+              const row = snapshot.rows[rowIdx];
+              return (
+                <tr key={rowIdx}>
+                  <td style={{ color: 'var(--ink-muted)' }}>{rowIdx + 1}</td>
+                  {visibleCols.map((col) => {
+                    const diff = snapshot.cellDiffMap[`${rowIdx}::${col}`];
+                    const val = row[col];
+                    const isNull = val === null || val === undefined || String(val).trim() === '';
+                    if (diff) {
+                      return (
+                        <td key={col} className="cell-diff">
+                          <span className="cell-diff-old">{diff.before}</span>
+                          <span>→ {diff.after}</span>
+                        </td>
+                      );
+                    }
+                    if (isNull) {
+                      return (
+                        <td key={col} className="cell-null">
+                          NULL
+                        </td>
+                      );
+                    }
+                    return <td key={col}>{String(val)}</td>;
+                  })}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       </div>
-    </>
+    </div>
   );
 }
 
-// ==================== View 3: Pipeline & Exportable Python Code ====================
+// ==================== View 3: Pipeline & Python Code ====================
 export function PipelineCodeView(props: {
   datasetName: string;
   snapshot: HistorySnapshot;
   canUndo: boolean;
   onUndo: () => void;
-  onReset: () => void;
   onExportCsv: () => void;
   onExportXlsx: () => void;
   onExportMd: () => void;
 }) {
-  const {
-    datasetName,
-    snapshot,
-    canUndo,
-    onUndo,
-    onReset,
-    onExportCsv,
-    onExportXlsx,
-    onExportMd,
-  } = props;
+  const { datasetName, snapshot, canUndo, onUndo, onExportCsv, onExportXlsx, onExportMd } = props;
   const [copied, setCopied] = useState(false);
   const pyCode = useMemo(
     () => generatePandasScript(datasetName, snapshot.steps),
@@ -461,9 +393,9 @@ export function PipelineCodeView(props: {
     try {
       await navigator.clipboard.writeText(pyCode);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      setTimeout(() => setCopied(false), 1600);
     } catch {
-      // ignore clipboard errors
+      // ignore
     }
   };
 
@@ -478,81 +410,104 @@ export function PipelineCodeView(props: {
   };
 
   return (
-    <>
-      <div className="stage-top">
-        <div>
-          <h2>可逆清洗流水线与 Python 脚本导出</h2>
-          <p className="stage-desc">
-            每一步操作均可回退，并实时同步生成等价的可复现 Python pandas 脚本
-          </p>
+    <div className="two-col">
+      <div className="surface-card">
+        <div className="card-toolbar">
+          <span className="tabular-nums" style={{ fontFamily: 'var(--font-mono)', fontWeight: 700 }}>
+            {snapshot.steps.length}
+          </span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={!canUndo}
+              onClick={onUndo}
+              aria-label="撤销上一步清洗"
+            >
+              <RotateCcw size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onExportCsv}
+              aria-label="导出清洗后 CSV 文件"
+            >
+              <Download size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onExportXlsx}
+              aria-label="导出清洗后 Excel 文件"
+            >
+              <FileSpreadsheet size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={onExportMd}
+              aria-label="导出清洗审计 Markdown 报告"
+            >
+              <FileText size={14} />
+            </button>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="btn-ghost" onClick={onExportCsv}>
-            <Download size={14} /> 导出 CSV
-          </button>
-          <button type="button" className="btn-ghost" onClick={onExportXlsx}>
-            <Download size={14} /> 导出 Excel (.xlsx)
-          </button>
-          <button type="button" className="btn-primary" onClick={onExportMd}>
-            <Download size={14} /> 导出审计报告 (.md)
-          </button>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {snapshot.steps.map((st, idx) => (
+            <div
+              key={st.id}
+              style={{
+                padding: '9px 11px',
+                borderRadius: 8,
+                border: '1px solid var(--border-hairline)',
+                background: 'var(--surface-canvas)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem', fontWeight: 600 }}>
+                {idx + 1}. {st.toolName}
+              </span>
+              <span className="tabular-nums" style={{ fontFamily: 'var(--font-mono)', fontSize: '0.78rem', color: 'var(--hue-success)' }}>
+                {st.cellsChanged > 0 ? `~${st.cellsChanged}` : ''}
+                {st.rowsRemoved > 0 ? ` -${st.rowsRemoved}r` : ''}
+                {st.colsRemoved > 0 ? ` -${st.colsRemoved}c` : ''}
+                {st.colsRenamed > 0 ? ` ✎${st.colsRenamed}` : ''}
+              </span>
+            </div>
+          ))}
         </div>
       </div>
 
-      <div className="two-col">
-        <div className="surface-card">
-          <div className="card-head">
-            <h3>清洗步骤时间线 ({snapshot.steps.length} 步)</h3>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button type="button" className="btn-ghost" disabled={!canUndo} onClick={onUndo}>
-                <RotateCcw size={13} /> 撤销上一步
-              </button>
-              <button type="button" className="btn-ghost" disabled={!canUndo} onClick={onReset}>
-                还原原始数据
-              </button>
-            </div>
+      <div className="surface-card">
+        <div className="card-toolbar">
+          <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.8rem', fontWeight: 700 }}>
+            .py
+          </span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => void handleCopy()}
+              aria-label="复制 Python 脚本"
+            >
+              {copied ? <Check size={14} color="var(--hue-success)" /> : <Copy size={14} />}
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={downloadPy}
+              aria-label="下载 Python 脚本文件"
+            >
+              <FileCode2 size={14} />
+            </button>
           </div>
-
-          {snapshot.steps.length === 0 ? (
-            <p style={{ color: 'var(--text-secondary)', margin: 0 }}>
-              尚未执行任何清洗步骤。点击右上角「一键智能清洗」或使用左侧智能体开始。
-            </p>
-          ) : (
-            <div className="timeline-list">
-              {snapshot.steps.map((st, idx) => (
-                <div key={st.id} className="timeline-item">
-                  <div className="timeline-title">
-                    <span>
-                      {idx + 1}. {st.title}
-                    </span>
-                    <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)', fontWeight: 400 }}>
-                      {st.timestamp}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-secondary)', marginTop: 4 }}>
-                    {st.summary}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
-
-        <div className="surface-card">
-          <div className="card-head">
-            <h3>等价 Python (pandas) 清洗代码</h3>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button type="button" className="btn-ghost" onClick={() => void handleCopy()}>
-                {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? '已复制' : '复制代码'}
-              </button>
-              <button type="button" className="btn-ghost" onClick={downloadPy}>
-                <FileCode2 size={13} /> 下载 .py
-              </button>
-            </div>
-          </div>
-          <pre className="code-panel">{pyCode}</pre>
-        </div>
+        <pre className="code-panel">{pyCode}</pre>
       </div>
-    </>
+    </div>
   );
 }
