@@ -195,6 +195,28 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
           {tab === 'policy' && (
             <div className="modal-panel">
               <div className="field-group">
+                <label>工作模式（切分 vs 整表）</label>
+                <div className="mode-switch-row">
+                  <button
+                    type="button"
+                    className={`mode-choice ${(draft.splitMode ?? 'ml_split') === 'ml_split' ? 'active' : ''}`}
+                    onClick={() => setDraft({ ...draft, splitMode: 'ml_split' })}
+                  >
+                    <div className="mode-choice-title">防泄露 ML 切分 (75/25)</div>
+                    <div className="mode-choice-sub">先切分，仅在 Train 拟合后应用于 Test</div>
+                  </button>
+                  <button
+                    type="button"
+                    className={`mode-choice ${draft.splitMode === 'full_table' ? 'active' : ''}`}
+                    onClick={() => setDraft({ ...draft, splitMode: 'full_table' })}
+                  >
+                    <div className="mode-choice-title">整表直接清洗 (单表)</div>
+                    <div className="mode-choice-sub">全表直接清洗并导出 cleaned_dataset.csv</div>
+                  </button>
+                </div>
+              </div>
+
+              <div className="field-group">
                 <label>执行方式</label>
                 <div className="mode-switch-row">
                   <button
@@ -232,8 +254,8 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
                     className={`mode-choice ${draft.strategy === 'traditional' ? 'active' : ''}`}
                     onClick={() => setDraft({ ...draft, strategy: 'traditional' })}
                   >
-                    <div className="mode-choice-title">传统截尾 + 标准缩放</div>
-                    <div className="mode-choice-sub">1.5×IQR 截尾 + StandardScaler</div>
+                    <div className="mode-choice-title">1.5×IQR 异常值封顶 + 标准化</div>
+                    <div className="mode-choice-sub">传统中位数填补 + IQR Capping + StandardScaler</div>
                   </button>
                 </div>
               </div>

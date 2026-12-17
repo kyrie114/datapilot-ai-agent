@@ -277,7 +277,7 @@ export async function runLlmAgentLoop(
     `推荐 Tier-2 策略：${config.strategy === 'robust_indicator' ? '缺失指示符 + Yeo-Johnson / RobustScaler' : '传统 1.5×IQR 截尾 + StandardScaler'}`,
     `护栏：protectTarget=${config.guardrails.protectTarget}, protectBinary=${config.guardrails.protectBinary}, interceptLeakage=${config.guardrails.interceptLeakage}`,
     meta
-      ? `当前数据集：${meta.filename}（版本 ${meta.snapshots[meta.currentIdx].ver}，目标列 ${meta.targetCol}，列数 ${meta.columns.length}）`
+      ? `当前数据集：${meta.filename}（版本 ${meta.snapshots[meta.currentIdx].ver}，模式 ${meta.splitMode === 'full_table' ? '整表直接清洗' : '防泄露 75:25 切分'}，目标列 ${meta.targetCol || '无'}，列数 ${meta.columns.length}）`
       : '尚未加载数据集',
   ].join('\n');
 
@@ -449,28 +449,43 @@ export async function runLocalDiagnosticTurn(
       kind: 'warn',
     });
   }
-  cb.onTrace({ label: 'inspect_dataset (Train-only)', content: '严格先做 75/25 分层切分，仅在 Train 侧扫描字段角色、伪空值、MNAR 缺失与事后泄露列…', kind: 'info' });
+  const scopeText = meta.splitMode === 'full_table'
+    ? '已处于 **整表直接清洗模式**：全表统一去重、填补、异常值/偏态处理与类别编码，产出标准化单表与 `report.txt`。'
+    : '已完成 `75% / 25%` 防泄露切分（Train `' + meta.snapshots[0].shape[0] + '` 总行按比例隔离），后续统计拟合绝不触碰 Test。';
+
+  cb.onTrace({
+    label: meta.splitMode === 'full_table' ? 'inspect_dataset (Full-Table)' : 'inspect_dataset (Train-only)',
+    content: meta.splitMode === 'full_table'
+      ? '扫描整表字段角色、缺失值、重复行、混合日期、异常值偏态与类别基数…'
+      : '严格先做 75/25 分层切分，仅在 Train 侧扫描字段角色、伪空值、MNAR 缺失与事后泄露列…',
+    kind: 'info',
+  });
   const profile = engine.inspectDataset(config.guardrails.skewThreshold);
   cb.onTrace({
     label: '体检完成',
-    content: `Train ${profile.trainRows} 行 / Test ${profile.testRows} 行 · Train 缺失 ${profile.totalMissing} · 疑似泄露/冗余 ${profile.leakageCandidates.length} 列 · 强偏态 ${profile.highlySkewedCols.length} 列`,
+    content: `${meta.splitMode === 'full_table' ? `全表 ${profile.trainRows} 行` : `Train ${profile.trainRows} 行 / Test ${profile.testRows} 行`} · 缺失 ${profile.totalMissing} · 疑似泄露/冗余 ${profile.leakageCandidates.length} 列 · 强偏态 ${profile.highlySkewedCols.length} 列 · 待编码类别 ${profile.roles.categoricalCols.length} 列`,
     kind: 'ok',
   });
-  cb.onFinishTrace('已完成防泄露数据体检');
+  cb.onFinishTrace(meta.splitMode === 'full_table' ? '已完成整表动态清洗体检' : '已完成防泄露数据体检');
 
   const topSkew = profile.highlySkewedCols.slice(0, 4).map((x) => `\`${x.col}\` (skew=${x.skew}, max=${x.max})`).join('、');
   const leakText = profile.leakageCandidates.map((l) => `\`${l.column}\` (${l.reason})`).join('、');
   const mnarText = profile.mnarCols.filter((m) => m.informativeMissing).slice(0, 4).map((m) => `\`${m.column}\` (|r|=${Math.abs(m.missingTargetCorr ?? 0).toFixed(2)})`).join('、');
+  const catText = profile.roles.categoricalCols.slice(0, 6).map((c) => `\`${c}\``).join('、');
 
   const bullets = [
-    `- **防泄露切分**：已完成 \`75% / 25%\` 随机切分（Train \`${profile.trainRows}\` 行 / Test \`${profile.testRows}\` 行），后续统计拟合绝不触碰 Test。`,
+    meta.splitMode === 'full_table'
+      ? `- **整表直接清洗模式**：全表共 \`${profile.trainRows}\` 行，完成后可一键下载 \`cleaned_dataset.csv\` 与决策报告 \`report.txt\`。`
+      : `- **防泄露切分**：已完成 \`75% / 25%\` 随机切分（Train \`${profile.trainRows}\` 行 / Test \`${profile.testRows}\` 行），后续统计拟合绝不触碰 Test。`,
     profile.ingestionRepaired ? `- **摄入自修复**：自动修通未见文件格式（${profile.ingestionPatches.join('；')}）。` : '',
     profile.dirtyNumericCols.length || profile.dirtyDatetimeCols.length
-      ? `- **Tier-1 待标准化**：发现 \`${profile.dirtyNumericCols.length}\` 个混合单位/伪空值数值列、\`${profile.dirtyDatetimeCols.length}\` 个混排日期列。`
+      ? `- **格式与日期清洗**：发现 \`${profile.dirtyNumericCols.length}\` 个混合单位/伪空值数值列、\`${profile.dirtyDatetimeCols.length}\` 个混排日期列。`
       : '',
-    leakText ? `- **高风险列拦截**：在 Train 侧捕获 ${leakText}。` : '- **泄露审计**：未在当前特征中发现单变量疑似泄露列。',
+    leakText ? `- **冗余/泄露拦截**：捕获 ${leakText}。` : '- **冗余/泄露检查**：未发现高风险单变量泄露或常量列。',
     mnarText ? `- **信息性缺失 (MNAR)**：${mnarText} 的缺失状态与目标列 \`${profile.targetCol}\` 显著相关，建议保留 \`__is_missing\` 二值信号。` : '',
-    topSkew ? `- **偏态与长尾**：检测到 \`${profile.highlySkewedCols.length}\` 个高偏态列，主要为 ${topSkew}。` : '',
+    topSkew ? `- **异常值/偏态处理**：检测到 \`${profile.highlySkewedCols.length}\` 个高偏态或离群列，主要为 ${topSkew}。` : '',
+    catText ? `- **类别变量编码**：检测到 \`${profile.roles.categoricalCols.length}\` 个字符串类别列（${catText}${profile.roles.categoricalCols.length > 6 ? ' 等' : ''}），将按基数动态做 One-Hot 或频次编码。` : '',
+    `- **双轨透明度保证**：${scopeText}`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -478,7 +493,7 @@ export async function runLocalDiagnosticTurn(
   const planSteps = engine.buildSuggestedPlan(profile, config.strategy, config.guardrails);
 
   if (config.execMode === 'auto' || /直接执行|自动清洗|自动执行/i.test(userText)) {
-    await streamText(`已完成 **${meta.filename}** 的防泄露诊断（自动执行模式）：\n\n${bullets}\n\n正在按策略自动依次运行以下 \`${planSteps.length}\` 步流水线…`);
+    await streamText(`已完成 **${meta.filename}** 的动态诊断（自动执行模式）：\n\n${bullets}\n\n正在按策略自动依次运行以下 \`${planSteps.length}\` 步流水线…`);
     for (const st of planSteps.filter((s) => s.checked)) {
       const r = engine.executePlanStep(st, config.guardrails, config.strategy);
       if (r.ok) {
@@ -487,19 +502,22 @@ export async function runLocalDiagnosticTurn(
     }
     const topCol = profile.highlySkewedCols[0]?.col || meta.hotCols[0]?.col;
     if (topCol) cb.onAddArtifact({ title: '分布对比', subtitle: `查看 ${topCol} 变换前后分布`, tab: 'viz', focusCol: topCol });
-    cb.onAddArtifact({ title: '泄露与审计', subtitle: 'Train/Test PSI 漂移与对抗检验', tab: 'audit' });
-    cb.onAddArtifact({ title: '复现代码', subtitle: 'preprocess_pipeline.py', tab: 'code' });
-    cb.onAddArtifact({ title: '数据 Diff', subtitle: '逐单元格变更与 CSV/XLSX 导出', tab: 'diff' });
+    cb.onAddArtifact({ title: '泄露与审计', subtitle: 'PSI 漂移与对抗检验', tab: 'audit' });
+    cb.onAddArtifact({ title: '决策报告 (report.txt)', subtitle: '逐列解释为什么这样处理', tab: 'report' });
+    cb.onAddArtifact({ title: '双轨导出与 Diff', subtitle: 'cleaned.csv + report.txt', tab: 'diff' });
     return;
   }
 
-  await streamText(`已完成 **${meta.filename}** 的防泄露结构体检：\n\n${bullets}\n\n下方已生成预处理建议方案（默认策略：\`${config.strategy === 'robust_indicator' ? '缺失指示 + Yeo-Johnson/RobustScaler' : '1.5×IQR 截尾 + StandardScaler'}\`），可勾选调整后点击「确认执行」；若在左下角「设置」配置 DeepSeek / OpenAI API Key，还可直接用自然语言多轮交互调整步骤。`);
+  await streamText(`已完成 **${meta.filename}** 的动态数据体检：\n\n${bullets}\n\n下方已生成预处理建议方案（策略：\`${config.strategy === 'robust_indicator' ? '缺失指示 + Yeo-Johnson/RobustScaler + 类别编码' : '1.5×IQR 异常值封顶 + StandardScaler + 类别编码'}\`），可勾选调整后点击「确认执行」；执行后可在右侧「报告 / 数据」一键下载 **标准化数据集 + report.txt 决策报告**。`);
 
   if (planSteps.length > 0) {
-    cb.onProposePlan('建议预处理方案（Train 拟合 / Test 严格隔离）', planSteps);
+    cb.onProposePlan(
+      meta.splitMode === 'full_table' ? '建议动态清洗方案（整表模式 -> 双轨交付）' : '建议预处理方案（Train 拟合 / Test 严格隔离）',
+      planSteps
+    );
   }
   const topCol = profile.highlySkewedCols[0]?.col || meta.hotCols[0]?.col || meta.numericCols[0];
   if (topCol) cb.onAddArtifact({ title: '分布诊断', subtitle: `查看 ${topCol} 直方图与离群点`, tab: 'viz', focusCol: topCol });
-  cb.onAddArtifact({ title: '泄露与审计', subtitle: '查看 Train 泄露拦截与对抗测试', tab: 'audit' });
-  cb.onAddArtifact({ title: '质量报告', subtitle: '查看结构化预处理报告', tab: 'report' });
+  cb.onAddArtifact({ title: '泄露与审计', subtitle: '查看泄露拦截与对抗测试', tab: 'audit' });
+  cb.onAddArtifact({ title: '决策报告 (report.txt)', subtitle: '逐列决策依据与质量对照', tab: 'report' });
 }

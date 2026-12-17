@@ -46,6 +46,7 @@ function defaultConfig(): AgentConfig {
     apiKey: '',
     thinking: false,
     execMode: 'plan_first',
+    splitMode: 'ml_split',
     strategy: 'robust_indicator',
     systemPrompt: DEFAULT_SYSTEM_PROMPT,
     guardrails: {
@@ -264,14 +265,16 @@ export function App() {
 
     const userText =
       text ||
-      `请分析「${pendingFile?.name}」并生成防泄露数据预处理方案（目标列 y=${pendingFile?.targetCol}）。`;
+      `请分析「${pendingFile?.name}」并生成预处理方案（${pendingFile?.targetCol ? `目标列 y=${pendingFile.targetCol}` : '整表直接清洗'}）。`;
 
     if (pendingFile) {
+      const effectiveMode = !pendingFile.targetCol.trim() ? 'full_table' : (config.splitMode ?? 'ml_split');
       const loadRes = engineRef.current.loadFromRawCsv(
         pendingFile.name,
         pendingFile.rawCsv,
         pendingFile.targetCol,
         pendingFile.taskType,
+        effectiveMode,
       );
       if (!loadRes.ok) {
         showToast(loadRes.error || '数据装载失败');
@@ -280,7 +283,11 @@ export function App() {
       setStagedFile(null);
       syncMetaFromEngine();
       if (loadRes.ingestionRepaired) {
-        showToast('已自动完成分号/脏表头格式修复并按 75/25 锁定 Train/Test 分片');
+        showToast(
+          effectiveMode === 'full_table'
+            ? '已自动修复分号/脏表头格式并装载整表数据'
+            : '已自动完成分号/脏表头格式修复并按 75/25 锁定 Train/Test 分片'
+        );
       }
     }
 
@@ -289,7 +296,7 @@ export function App() {
       role: 'user',
       text: userText,
       fileLabel: pendingFile
-        ? `${pendingFile.name} · y=${pendingFile.targetCol} · ${pendingFile.rowCountApprox}×${pendingFile.colCountApprox}`
+        ? `${pendingFile.name} · ${pendingFile.targetCol ? `y=${pendingFile.targetCol}` : '整表清洗'} · ${pendingFile.rowCountApprox}×${pendingFile.colCountApprox}`
         : undefined,
       traces: [],
       artifacts: [],
@@ -492,17 +499,18 @@ export function App() {
       traceSummary: `已执行 ${selectedSteps.length} 个计划步骤 · 当前版本 ${lastVer}`,
       traces,
       text: [
-        `已完成所选预处理步骤，当前激活快照版本为 **${lastVer}**（全程严格遵守 \`fit(Train) -> transform(Test)\` 防泄露边界）：`,
+        `已完成所选预处理步骤，当前激活快照版本为 **${lastVer}**（${curMeta?.splitMode === 'full_table' ? '整表直接清洗模式' : '全程严格遵守 `fit(Train) -> transform(Test)` 防泄露边界'}）：`,
         '',
         ...results,
         '',
-        '可点击下方工作区胶囊查看 `v0 → ' + lastVer + '` 分布形态对比、防泄露对抗检验、独立 Python 导出脚本与单元格 Diff。',
+        '可点击下方工作区胶囊查看 `v0 → ' + lastVer + '` 分布形态对比、**report.txt 决策解释报告**、独立 Python 导出脚本与双轨数据下载（`cleaned.csv + report.txt`）。',
       ].join('\n'),
       artifacts: [
         { title: '分布对照', subtitle: '查看偏度与箱线变化', tab: 'viz', focusCol: hotCol },
+        { title: '决策报告 (report.txt)', subtitle: '逐列解释每一步为什么这样处理', tab: 'report' },
         { title: '防泄露审计', subtitle: 'KS/PSI 与对抗检验', tab: 'audit' },
         { title: '独立流水线', subtitle: '导出 scikit-learn 脚本', tab: 'code' },
-        { title: '单元格 Diff', subtitle: '查看变更与导出清洗集', tab: 'diff' },
+        { title: '双轨导出与 Diff', subtitle: 'cleaned.csv + report.txt', tab: 'diff' },
       ],
     };
 
@@ -587,7 +595,7 @@ export function App() {
                 <>
                   <span>{meta.filename}</span>
                   <span className="dim">
-                    {activeSnap?.ver || 'v0'} · y={meta.targetCol} · {activeSnap ? `${activeSnap.shape[0]}×${activeSnap.shape[1]}` : ''}
+                    {activeSnap?.ver || 'v0'} · {meta.splitMode === 'full_table' ? '整表模式' : `y=${meta.targetCol || '无'}`} · {activeSnap ? `${activeSnap.shape[0]}×${activeSnap.shape[1]}` : ''}
                   </span>
                 </>
               ) : (

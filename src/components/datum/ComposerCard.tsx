@@ -89,6 +89,7 @@ export function ComposerCard({
                 value={stagedFile.targetCol}
                 onChange={(e) => onChangeStagedTarget(e.target.value)}
               >
+                <option value="">y=无目标列(整表清洗)</option>
                 {stagedFile.columns.map((c) => (
                   <option key={c} value={c}>
                     y={c}

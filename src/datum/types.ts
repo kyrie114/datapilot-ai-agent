@@ -1,5 +1,6 @@
 export type ArtifactTab = 'viz' | 'audit' | 'code' | 'report' | 'diff';
 export type StrategyPreference = 'robust_indicator' | 'traditional';
+export type SplitMode = 'ml_split' | 'full_table';
 export type ExecMode = 'plan_first' | 'auto';
 export type ConnMode = 'direct' | 'proxy';
 
@@ -19,6 +20,7 @@ export interface AgentConfig {
   apiKey: string;
   thinking: boolean;
   execMode: ExecMode;
+  splitMode: SplitMode;
   strategy: StrategyPreference;
   systemPrompt: string;
   guardrails: GuardrailsConfig;
@@ -44,7 +46,23 @@ export interface PlanStep {
   desc: string;
   checked: boolean;
   code: string;
-  stepKind: 'tier1_repair' | 'leakage_dedup' | 'impute_indicator' | 'skew_scale' | 'custom_python';
+  stepKind:
+    | 'tier1_repair'
+    | 'leakage_dedup'
+    | 'impute_indicator'
+    | 'skew_scale'
+    | 'encode_categorical'
+    | 'custom_python';
+}
+
+export interface DecisionRecord {
+  version: string;
+  stepKind: string;
+  stageTitle: string;
+  targetColumns: string[];
+  action: string;
+  rationale: string;
+  metrics: string;
 }
 
 export interface TraceEntry {
@@ -204,6 +222,8 @@ export interface DiffPageData {
 export interface MetaBundle {
   filename: string;
   currentIdx: number;
+  splitMode: SplitMode;
+  decisionCount: number;
   targetCol: string;
   taskType: 'classification' | 'regression';
   snapshots: Array<{

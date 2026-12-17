@@ -173,6 +173,7 @@ export function ArtifactPane({
   const [onlyChanged, setOnlyChanged] = useState(false);
   const [roleFilter, setRoleFilter] = useState<'all' | 'continuous' | 'binary' | 'changed_cols'>('all');
   const [diffPage, setDiffPage] = useState(0);
+  const [reportView, setReportView] = useState<'txt' | 'md'>('txt');
   const [advResult, setAdvResult] = useState<AdversarialAuditResult | null>(null);
 
   const curVer = meta ? meta.snapshots[meta.currentIdx]?.ver : 'v0';
@@ -192,6 +193,11 @@ export function ArtifactPane({
   const codeText = useMemo(() => {
     if (!meta || activeTab !== 'code') return '';
     return engine.buildReproducibleScript(strategy);
+  }, [engine, meta, strategy, activeTab, curVer]);
+
+  const plainReportText = useMemo(() => {
+    if (!meta || activeTab !== 'report') return '';
+    return engine.buildPlainTextReport(strategy);
   }, [engine, meta, strategy, activeTab, curVer]);
 
   const reportHtml = useMemo(() => {
@@ -214,18 +220,36 @@ export function ArtifactPane({
     }
   };
 
-  const handleExportCsv = () => {
-    if (!meta) return;
+  const buildCleanedCsvString = () => {
     const rec = engine.getCurrentRecords();
     const esc = (v: unknown) => {
       if (v === null || v === undefined) return '';
       const s = String(v);
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
-    const csv = [rec.columns.map(esc).join(','), ...rec.rows.map((r) => r.map(esc).join(','))].join('\n');
+    return [rec.columns.map(esc).join(','), ...rec.rows.map((r) => r.map(esc).join(','))].join('\n');
+  };
+
+  const handleExportCsv = () => {
+    if (!meta) return;
+    const csv = buildCleanedCsvString();
     const base = meta.filename.replace(/\.[^.]+$/, '');
-    downloadBlob(`${base}_cleaned.csv`, '\uFEFF' + csv, 'text/csv;charset=utf-8');
-    onToast('已导出 CSV');
+    const outName = meta.splitMode === 'full_table' ? `${base}_cleaned_dataset.csv` : `${base}_cleaned.csv`;
+    downloadBlob(outName, '\uFEFF' + csv, 'text/csv;charset=utf-8');
+    onToast(`已导出 ${outName}`);
+  };
+
+  const handleExportDualTrack = () => {
+    if (!meta) return;
+    const base = meta.filename.replace(/\.[^.]+$/, '');
+    const csvName = meta.splitMode === 'full_table' ? `${base}_cleaned_dataset.csv` : `${base}_cleaned.csv`;
+    const csv = buildCleanedCsvString();
+    const txtReport = engine.buildPlainTextReport(strategy);
+    downloadBlob(csvName, '\uFEFF' + csv, 'text/csv;charset=utf-8');
+    window.setTimeout(() => {
+      downloadBlob(`${base}_report.txt`, txtReport, 'text/plain;charset=utf-8');
+    }, 180);
+    onToast(`双轨导出完成：${csvName} + ${base}_report.txt`);
   };
 
   const handleExportXlsx = () => {
@@ -536,22 +560,64 @@ export function ArtifactPane({
           </div>
         )}
 
-        {/* Panel 4: Report */}
+        {/* Panel 4: Dual-Track Transparent Decision Report (report.txt + Markdown) */}
         {activeTab === 'report' && (
           <div className="artifact-panel">
-            <div className="artifact-toolbar">
-              <span className="mono" style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                preprocessing_report.md
-              </span>
-              <button
-                type="button"
-                className="btn-quiet"
-                onClick={() => downloadBlob('preprocessing_report.md', engine.buildMarkdownReport(), 'text/markdown;charset=utf-8')}
-              >
-                导出
-              </button>
+            <div className="artifact-toolbar" style={{ flexWrap: 'wrap', gap: 6 }}>
+              <div className="role-filter-pills">
+                <button
+                  type="button"
+                  className={`role-pill ${reportView === 'txt' ? 'active' : ''}`}
+                  onClick={() => setReportView('txt')}
+                >
+                  report.txt (决策原因)
+                </button>
+                <button
+                  type="button"
+                  className={`role-pill ${reportView === 'md' ? 'active' : ''}`}
+                  onClick={() => setReportView('md')}
+                >
+                  Markdown 摘要
+                </button>
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  onClick={() => {
+                    const base = meta?.filename.replace(/\.[^.]+$/, '') || 'dataset';
+                    downloadBlob(`${base}_report.txt`, plainReportText, 'text/plain;charset=utf-8');
+                    onToast(`已导出 ${base}_report.txt`);
+                  }}
+                >
+                  导出 report.txt
+                </button>
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  onClick={() => {
+                    const base = meta?.filename.replace(/\.[^.]+$/, '') || 'dataset';
+                    downloadBlob(`${base}_report.md`, engine.buildMarkdownReport(), 'text/markdown;charset=utf-8');
+                    onToast(`已导出 ${base}_report.md`);
+                  }}
+                >
+                  导出 .md
+                </button>
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  style={{ color: 'var(--accent)', borderColor: 'rgba(201, 100, 66, 0.36)' }}
+                  onClick={handleExportDualTrack}
+                >
+                  双轨导出 (CSV+report.txt)
+                </button>
+              </div>
             </div>
-            <div className="report-box" dangerouslySetInnerHTML={{ __html: reportHtml }} />
+            {reportView === 'txt' ? (
+              <pre className="code-viewer" style={{ whiteSpace: 'pre-wrap' }}>{plainReportText}</pre>
+            ) : (
+              <div className="report-box" dangerouslySetInnerHTML={{ __html: reportHtml }} />
+            )}
           </div>
         )}
 
@@ -583,12 +649,20 @@ export function ArtifactPane({
                   仅看变更行
                 </label>
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                 <button type="button" className="btn-quiet" onClick={handleExportCsv}>
                   CSV
                 </button>
                 <button type="button" className="btn-quiet" onClick={handleExportXlsx}>
                   Excel
+                </button>
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  style={{ color: 'var(--accent)', borderColor: 'rgba(201, 100, 66, 0.36)' }}
+                  onClick={handleExportDualTrack}
+                >
+                  双轨导出
                 </button>
               </div>
             </div>

@@ -16,6 +16,7 @@ import type {
   CellValue,
   ColumnVizData,
   DatasetInspection,
+  DecisionRecord,
   DiffPageData,
   DriftFeatureMetric,
   ExecMode,
@@ -27,6 +28,7 @@ import type {
   PlanStep,
   RolesSummary,
   SnapshotRecord,
+  SplitMode,
   StrategyPreference,
 } from './types';
 
@@ -210,6 +212,7 @@ export class DatumSnapshotEngine {
   private filename = '';
   private targetCol = 'y';
   private taskType: 'classification' | 'regression' = 'classification';
+  private splitMode: SplitMode = 'ml_split';
   private snapshots: SnapshotRecord[] = [];
   private currentIdx = 0;
   private ingestionPatches: string[] = [];
@@ -222,9 +225,11 @@ export class DatumSnapshotEngine {
   private flexibleDates = false;
   private leakageHistory: LeakageAuditRow[] = [];
   private mnarHistory: MnarAuditRow[] = [];
+  private decisionLog: DecisionRecord[] = [];
 
   public reset(): void {
     this.filename = '';
+    this.splitMode = 'ml_split';
     this.snapshots = [];
     this.currentIdx = 0;
     this.ingestionPatches = [];
@@ -235,17 +240,30 @@ export class DatumSnapshotEngine {
     this.flexibleDates = false;
     this.leakageHistory = [];
     this.mnarHistory = [];
+    this.decisionLog = [];
   }
 
   public hasDataset(): boolean {
     return this.snapshots.length > 0;
   }
 
+  public getSplitMode(): SplitMode {
+    return this.splitMode;
+  }
+
+  public getDecisionLog(): DecisionRecord[] {
+    return this.decisionLog.filter((d) => {
+      const idx = Number(d.version.replace(/^v/, ''));
+      return Number.isFinite(idx) && idx <= this.currentIdx;
+    });
+  }
+
   public loadFromRawCsv(
     filename: string,
     rawCsv: string,
     targetCol: string,
-    taskType: 'classification' | 'regression'
+    taskType: 'classification' | 'regression',
+    splitMode: SplitMode = 'ml_split'
   ): {
     ok: boolean;
     rows: number;
@@ -256,11 +274,14 @@ export class DatumSnapshotEngine {
   } {
     this.reset();
     this.filename = filename;
-    this.targetCol = targetCol;
+    this.targetCol = targetCol.trim();
     this.taskType = taskType;
+    this.splitMode = !this.targetCol ? 'full_table' : splitMode;
 
     let parsed = parseRawCsv(rawCsv, ',', 0);
-    let rep = verifyRawIngestionContract(parsed.headers, parsed.rows, targetCol);
+    const validationTarget =
+      this.splitMode === 'full_table' && !this.targetCol ? (parsed.headers[0] || '') : this.targetCol;
+    let rep = verifyRawIngestionContract(parsed.headers, parsed.rows, validationTarget);
     let delim = ',';
     let hRow = 0;
     const patches: string[] = [];
@@ -279,11 +300,13 @@ export class DatumSnapshotEngine {
         flexibleDatetimeParse: false,
         normalizeCategories: true,
       };
-      const repaired = diagnoseAndRepairIngestion(rawCsv, targetCol, baseCfg);
+      const repaired = diagnoseAndRepairIngestion(rawCsv, validationTarget, baseCfg);
       delim = repaired.nextConfig.delimiter;
       hRow = repaired.nextConfig.headerRow;
       parsed = parseRawCsv(rawCsv, delim, hRow);
-      rep = verifyRawIngestionContract(parsed.headers, parsed.rows, targetCol);
+      const nextValTarget =
+        this.splitMode === 'full_table' && !this.targetCol ? (parsed.headers[0] || '') : this.targetCol;
+      rep = verifyRawIngestionContract(parsed.headers, parsed.rows, nextValTarget);
       patches.push(...repaired.patches);
     }
 
@@ -325,14 +348,17 @@ export class DatumSnapshotEngine {
     );
 
     const normMap = normalizeColumnNames(cols);
-    const normTarget = normalizeColumnNames([targetCol])[targetCol];
-    let targetIdx = cols.indexOf(targetCol);
-    if (targetIdx === -1) {
+    const normTarget = this.targetCol ? normalizeColumnNames([this.targetCol])[this.targetCol] : '';
+    let targetIdx = this.targetCol ? cols.indexOf(this.targetCol) : -1;
+    if (targetIdx === -1 && this.targetCol) {
       targetIdx = cols.findIndex((c) => normMap[c] === normTarget);
     }
     if (targetIdx >= 0) this.targetCol = cols[targetIdx];
 
-    const splitTags = assignTrainTestSplit(typedRows, targetIdx, taskType);
+    const splitTags =
+      this.splitMode === 'full_table'
+        ? typedRows.map(() => 'train' as const)
+        : assignTrainTestSplit(typedRows, targetIdx, taskType);
 
     this.snapshots = [
       {
@@ -348,6 +374,17 @@ export class DatumSnapshotEngine {
       },
     ];
     this.currentIdx = 0;
+    if (patches.length > 0) {
+      this.decisionLog.push({
+        version: 'v0',
+        stepKind: 'raw_ingestion',
+        stageTitle: '原始文件摄取自修复',
+        targetColumns: cols,
+        action: `自动识别分隔符 (${JSON.stringify(delim)}) 与真实表头行 (header=${hRow})`,
+        rationale: `默认逗号/首行解析触发契约失败，智能体自动回溯探测后无损修复：${patches.join('；')}`,
+        metrics: `${typedRows.length} 行 × ${cols.length} 列`,
+      });
+    }
 
     return {
       ok: true,
@@ -619,12 +656,13 @@ export class DatumSnapshotEngine {
     guardrails: GuardrailsConfig
   ): PlanStep[] {
     const steps: PlanStep[] = [];
+    const scopeLabel = this.splitMode === 'full_table' ? '全表' : 'Train';
 
     if (profile.dirtyNumericCols.length > 0 || profile.dirtyDatetimeCols.length > 0) {
       steps.push({
         id: 'tier1_repair',
         title: `Tier-1 格式标准化与自修复（${profile.dirtyNumericCols.length} 数值列 / ${profile.dirtyDatetimeCols.length} 日期列）`,
-        desc: `统一清理单位/科学计数法/欧式逗号小数、挖掘未见伪空值并展开混合日期（双侧无状态执行，零分布泄露）`,
+        desc: `统一清理单位/科学计数法/欧式逗号小数、挖掘未见伪空值并展开混合日期（${this.splitMode === 'full_table' ? '无状态格式规范化' : '双侧无状态执行，零分布泄露'}）`,
         checked: true,
         stepKind: 'tier1_repair',
         code: `# Tier-1 无状态格式修复\nfor c in ${JSON.stringify(profile.dirtyNumericCols)}:\n    df[c] = parse_numeric_with_units(df[c])\nfor dt_col in ${JSON.stringify(profile.dirtyDatetimeCols)}:\n    df = expand_datetime_components(df, dt_col)`,
@@ -635,11 +673,17 @@ export class DatumSnapshotEngine {
     if (dropTargets.length > 0 || profile.trainDuplicates > 0) {
       steps.push({
         id: 'leakage_dedup',
-        title: `训练集泄露/冗余拦截与去重（拦截 ${dropTargets.length} 列 · Train 去重 ${profile.trainDuplicates} 行）`,
-        desc: `严格在 Train 侧识别并移除事后泄露列/ID/常量列，仅对 Train 去重，Test 保持 100% 原行数不删行`,
-        checked: guardrails.interceptLeakage,
+        title: `${scopeLabel}冗余/泄露拦截与去重（拦截 ${dropTargets.length} 列 · 去重 ${profile.trainDuplicates} 行）`,
+        desc:
+          this.splitMode === 'full_table'
+            ? '移除常量/ID/事后泄露列并清除整表完全重复行，消除冗余记录干扰'
+            : '严格在 Train 侧识别并移除事后泄露列/ID/常量列，仅对 Train 去重，Test 保持 100% 原行数不删行',
+        checked: guardrails.interceptLeakage || profile.trainDuplicates > 0,
         stepKind: 'leakage_dedup',
-        code: `# 仅在 Train 拟合拦截与去重，Test 保持全部样本\nX_tr = X_tr.drop_duplicates()\nX_tr, X_te = X_tr.drop(columns=${JSON.stringify(dropTargets)}), X_te.drop(columns=${JSON.stringify(dropTargets)})`,
+        code:
+          this.splitMode === 'full_table'
+            ? `df = df.drop_duplicates()\ndf = df.drop(columns=${JSON.stringify(dropTargets)}, errors="ignore")`
+            : `# 仅在 Train 拟合拦截与去重，Test 保持全部样本\nX_tr = X_tr.drop_duplicates()\nX_tr, X_te = X_tr.drop(columns=${JSON.stringify(dropTargets)}), X_te.drop(columns=${JSON.stringify(dropTargets)})`,
       });
     }
 
@@ -649,18 +693,18 @@ export class DatumSnapshotEngine {
         id: 'impute_indicator',
         title:
           strategy === 'robust_indicator'
-            ? `Train 拟合填补 + 保留缺失指示列（${mnarCount} 列呈 MNAR 关联）`
-            : 'Train 拟合中位数 / 众数填补（无缺失指示列）',
+            ? `${scopeLabel}拟合填补 + 保留缺失指示列（${mnarCount} 列呈 MNAR 关联）`
+            : `${scopeLabel}拟合中位数 / 众数填补（无缺失指示列）`,
         desc:
           strategy === 'robust_indicator'
-            ? '中位数严格在 Train 拟合后应用于 Test，并为含缺失列追加 __is_missing 二值信号保留缺测语义'
-            : '仅在 Train 计算中位数并填充 Train/Test 缺失值',
+            ? `中位数在 ${scopeLabel} 拟合后填充缺失，并为含缺失列追加 __is_missing 二值信号保留缺测语义`
+            : `在 ${scopeLabel} 计算中位数/众数并填充所有缺失值`,
         checked: true,
         stepKind: 'impute_indicator',
         code:
           strategy === 'robust_indicator'
-            ? `# Train 拟合缺失指示 + 中位数填补\nimp = IndicativeMedianImputer(add_indicator=True)\nX_tr, X_te = imp.fit_transform(X_tr), imp.transform(X_te)`
-            : `imp = SimpleImputer(strategy="median")\nX_tr, X_te = imp.fit_transform(X_tr), imp.transform(X_te)`,
+            ? `imp = IndicativeMedianImputer(add_indicator=True)\n${this.splitMode === 'full_table' ? 'df = imp.fit_transform(df)' : 'X_tr, X_te = imp.fit_transform(X_tr), imp.transform(X_te)'}`
+            : `imp = SimpleImputer(strategy="median")\n${this.splitMode === 'full_table' ? 'df = imp.fit_transform(df)' : 'X_tr, X_te = imp.fit_transform(X_tr), imp.transform(X_te)'}`,
       });
     }
 
@@ -669,20 +713,31 @@ export class DatumSnapshotEngine {
       title:
         strategy === 'robust_indicator'
           ? `偏态 Yeo-Johnson + RobustScaler 稳健缩放（保护二值列与目标列）`
-          : '传统 1.5×IQR 极值截尾 + StandardScaler 缩放',
+          : `1.5×IQR 异常值封顶 + StandardScaler 缩放`,
       desc:
         strategy === 'robust_indicator'
-          ? `仅对 Train |skew| >= ${guardrails.skewThreshold} 的连续列做 Yeo-Johnson 幂变换与 RobustScaler，保留有效重尾信号`
-          : `在 Train 计算 Q1/Q3 对连续特征做 1.5×IQR 截尾并标准化（对照组基准）`,
+          ? `仅对 ${scopeLabel} |skew| >= ${guardrails.skewThreshold} 的连续列做 Yeo-Johnson 幂变换与 RobustScaler，保留有效重尾信号`
+          : `在 ${scopeLabel} 计算 Q1/Q3 对连续特征做 1.5×IQR 上下界封顶（Capping）并标准化`,
       checked: true,
       stepKind: 'skew_scale',
       code:
         strategy === 'robust_indicator'
-          ? `pt = PowerTransformer(method="yeo-johnson")\nrs = RobustScaler()\nX_tr[skew_cols] = pt.fit_transform(X_tr[skew_cols])\nX_te[skew_cols] = pt.transform(X_te[skew_cols])\nX_tr[cont_cols] = rs.fit_transform(X_tr[cont_cols])\nX_te[cont_cols] = rs.transform(X_te[cont_cols])`
-          : `clipper = TrainFittedIQRClipper(1.5)\nsc = StandardScaler()\nX_tr[cont_cols] = sc.fit_transform(clipper.fit_transform(X_tr[cont_cols]))\nX_te[cont_cols] = sc.transform(clipper.transform(X_te[cont_cols]))`,
+          ? `pt = PowerTransformer(method="yeo-johnson")\nrs = RobustScaler()\n${this.splitMode === 'full_table' ? 'df[skew_cols] = pt.fit_transform(df[skew_cols])\ndf[cont_cols] = rs.fit_transform(df[cont_cols])' : 'X_tr[skew_cols] = pt.fit_transform(X_tr[skew_cols])\nX_te[skew_cols] = pt.transform(X_te[skew_cols])\nX_tr[cont_cols] = rs.fit_transform(X_tr[cont_cols])\nX_te[cont_cols] = rs.transform(X_te[cont_cols])'}`
+          : `clipper = TrainFittedIQRClipper(1.5)\nsc = StandardScaler()\n${this.splitMode === 'full_table' ? 'df[cont_cols] = sc.fit_transform(clipper.fit_transform(df[cont_cols]))' : 'X_tr[cont_cols] = sc.fit_transform(clipper.fit_transform(X_tr[cont_cols]))\nX_te[cont_cols] = sc.transform(clipper.transform(X_te[cont_cols]))'}`,
     });
 
-    return steps;
+    if (profile.roles.categoricalCols.length > 0) {
+      steps.push({
+        id: 'encode_categorical',
+        title: `类别变量智能编码（${profile.roles.categoricalCols.length} 列 · One-Hot / 频次编码）`,
+        desc: `低中基数（≤12 类）做 One-Hot 展开，高基数（>12 类）做频次编码；${this.splitMode === 'full_table' ? '全表生成数值矩阵' : '词表严格在 Train 拟合，Test 未见类别自动安全置 0'}`,
+        checked: true,
+        stepKind: 'encode_categorical',
+        code: `ohe = OneHotEncoder(handle_unknown="ignore", sparse_output=False)\n${this.splitMode === 'full_table' ? 'df_encoded = encode_categoricals(df, max_ohe_card=12)' : 'X_tr = fit_encode_categoricals(X_tr, max_ohe_card=12)\nX_te = transform_encode_categoricals(X_te)'}`,
+      });
+    }
+
+    return steps.slice(0, Math.max(2, guardrails.maxSteps));
   }
 
   private countChangedCells(rowsA: CellValue[][], colsA: string[], rowsB: CellValue[][], colsB: string[]): number {
@@ -706,6 +761,27 @@ export class DatumSnapshotEngine {
     return changed;
   }
 
+  private recordDecision(
+    version: string,
+    stepKind: string,
+    stageTitle: string,
+    targetColumns: string[],
+    action: string,
+    rationale: string,
+    metrics: string
+  ): void {
+    this.decisionLog = this.decisionLog.filter((d) => d.version !== version);
+    this.decisionLog.push({
+      version,
+      stepKind,
+      stageTitle,
+      targetColumns,
+      action,
+      rationale,
+      metrics,
+    });
+  }
+
   private pushSnapshot(
     title: string,
     code: string,
@@ -718,6 +794,10 @@ export class DatumSnapshotEngine {
     const prev = this.getCurrentSnap();
     const changedCells = this.countChangedCells(prev.rows, prev.columns, rows, columns);
     this.snapshots = this.snapshots.slice(0, this.currentIdx + 1);
+    this.decisionLog = this.decisionLog.filter((d) => {
+      const idx = Number(d.version.replace(/^v/, ''));
+      return Number.isFinite(idx) && idx < this.snapshots.length;
+    });
     const ver = `v${this.snapshots.length}`;
     this.snapshots.push({
       ver,
@@ -764,6 +844,9 @@ export class DatumSnapshotEngine {
     }
     if (step.stepKind === 'skew_scale') {
       return this.runSkewScaleStep(snap, step, guardrails, strategy);
+    }
+    if (step.stepKind === 'encode_categorical') {
+      return this.runEncodeCategoricalStep(snap, step, guardrails);
     }
     return this.executeCustomPython(step.code, step.title, guardrails);
   }
@@ -881,6 +964,18 @@ export class DatumSnapshotEngine {
     });
 
     const pushed = this.pushSnapshot('Tier-1 格式标准化与自修复', step.code, newCols, newTypes, newRows, [...snap.splitTags], 'tier1_repair');
+    const repairedCols = [...dirtyNumCols, ...dirtyDateCols];
+    this.recordDecision(
+      pushed.version,
+      'tier1_repair',
+      '格式标准化与日期/单位修复',
+      repairedCols,
+      `清洗 ${dirtyNumCols.length} 个混合单位/科学计数数值列，展开 ${dirtyDateCols.length} 个混排日期列为 year/month/dayofweek，并将 ${this.extraNullTokens.length} 类伪空值统一置为 null`,
+      patches.length
+        ? `仅在可观测样本探测到脏格式并自动生成无状态修复补丁：${patches.join('；')}`
+        : '执行无状态格式统一与列名规范化，未引入任何分布参数估计，保证零数据泄露。',
+      `矩阵维度 ${pushed.shapeBefore.join('×')} → ${pushed.shapeAfter.join('×')}，更新 ${pushed.changedCells} 处`
+    );
     return {
       ok: true,
       ...pushed,
@@ -927,11 +1022,34 @@ export class DatumSnapshotEngine {
       newTags.push(snap.splitTags[r]);
     }
 
-    const pushed = this.pushSnapshot('训练集泄露拦截与去重', step.code, newCols, newTypes, newRows, newTags, 'leakage_dedup');
+    const pushed = this.pushSnapshot(
+      this.splitMode === 'full_table' ? '全表冗余拦截与去重' : '训练集泄露拦截与去重',
+      step.code,
+      newCols,
+      newTypes,
+      newRows,
+      newTags,
+      'leakage_dedup'
+    );
+    const scopeName = this.splitMode === 'full_table' ? '全表' : '训练集 (Train)';
+    this.recordDecision(
+      pushed.version,
+      'leakage_dedup',
+      `${scopeName}冗余/泄露列拦截与去重`,
+      dropNames,
+      `剔除 ${dropNames.length} 列 (${dropNames.join(', ') || '无'})，在 ${scopeName} 移除 ${removedTrainDups} 条完全重复行`,
+      dropNames.length
+        ? `命中常量列/ID主键/高风险事后泄露规则：${this.leakageHistory.filter((l) => l.dropped).map((l) => `${l.column}(${l.reason})`).join('；')}${this.splitMode === 'ml_split' ? '；且严格保留 Test 全部样本行数' : ''}`
+        : `未检出高风险泄露列；仅清理 ${scopeName} 的 ${removedTrainDups} 条重复记录以消除样本权重失真。`,
+      `维度 ${pushed.shapeBefore.join('×')} → ${pushed.shapeAfter.join('×')}`
+    );
     return {
       ok: true,
       ...pushed,
-      detail: `已移除 ${dropNames.length} 列 (${dropNames.join(', ') || '无'})；Train 去重 ${removedTrainDups} 行，Test 完整保留`,
+      detail:
+        this.splitMode === 'full_table'
+          ? `已移除 ${dropNames.length} 列 (${dropNames.join(', ') || '无'})；全表去重 ${removedTrainDups} 行`
+          : `已移除 ${dropNames.length} 列 (${dropNames.join(', ') || '无'})；Train 去重 ${removedTrainDups} 行，Test 完整保留`,
     };
   }
 
@@ -998,8 +1116,9 @@ export class DatumSnapshotEngine {
       return [...filled, ...indFlags];
     });
 
+    const scopeName = this.splitMode === 'full_table' ? '全表' : 'Train';
     const pushed = this.pushSnapshot(
-      strategy === 'robust_indicator' ? 'Train 拟合填补 + 缺失指示列' : 'Train 拟合中位数/众数填补',
+      strategy === 'robust_indicator' ? `${scopeName} 拟合填补 + 缺失指示列` : `${scopeName} 拟合中位数/众数填补`,
       step.code,
       newCols,
       newTypes,
@@ -1007,10 +1126,23 @@ export class DatumSnapshotEngine {
       [...snap.splitTags],
       'impute_indicator'
     );
+    const imputedNumCols = Array.from(colMedians.keys()).map((ci) => snap.columns[ci]);
+    const imputedCatCols = Array.from(colModes.keys()).map((ci) => snap.columns[ci]);
+    this.recordDecision(
+      pushed.version,
+      'impute_indicator',
+      '缺失值稳健填补与缺失语义保留',
+      [...imputedNumCols, ...imputedCatCols],
+      `对 ${imputedNumCols.length} 个数值列用中位数填补、${imputedCatCols.length} 个类别列用 ${strategy === 'robust_indicator' ? '__missing__' : '众数'} 填补，新增 ${indNames.length} 列缺失指示符`,
+      strategy === 'robust_indicator'
+        ? `仅在 ${scopeName} 拟合中位数避免极端值拉偏，同时保留 __is_missing 二值指示列使下游模型感知 MNAR 信息性缺失模式。`
+        : `使用 ${scopeName} 中位数与高频众数完成缺口填补，不额外增加特征维度。`,
+      `填补后缺失清零 · 新增 ${indNames.length} 指示列 · 变更 ${pushed.changedCells} 处`
+    );
     return {
       ok: true,
       ...pushed,
-      detail: `使用 Train 中位数/众数填充完成，新增 ${indNames.length} 个 __is_missing 二值指示列`,
+      detail: `使用 ${scopeName} 中位数/众数填充完成，新增 ${indNames.length} 个 __is_missing 二值指示列`,
     };
   }
 
@@ -1082,8 +1214,9 @@ export class DatumSnapshotEngine {
       })
     );
 
+    const scopeName = this.splitMode === 'full_table' ? '全表' : 'Train';
     const pushed = this.pushSnapshot(
-      strategy === 'robust_indicator' ? '偏态 Yeo-Johnson + RobustScaler' : '1.5×IQR 截尾 + StandardScaler',
+      strategy === 'robust_indicator' ? '偏态 Yeo-Johnson + RobustScaler' : '1.5×IQR 异常值封顶 + StandardScaler',
       step.code,
       [...snap.columns],
       [...snap.colTypes],
@@ -1091,13 +1224,168 @@ export class DatumSnapshotEngine {
       [...snap.splitTags],
       'skew_scale'
     );
+    const lambdaNotes = Array.from(lambdas.entries())
+      .slice(0, 6)
+      .map(([ci, lam]) => `${snap.columns[ci]}(λ=${lam.toFixed(2)})`)
+      .join(', ');
+    const clipNotes = Array.from(tradParams.entries())
+      .slice(0, 6)
+      .map(([ci, p]) => `${snap.columns[ci]}[${p.lo.toFixed(1)}, ${p.hi.toFixed(1)}]`)
+      .join(', ');
+    this.recordDecision(
+      pushed.version,
+      'skew_scale',
+      strategy === 'robust_indicator' ? '偏态压缩与抗离群值缩放' : '异常值封顶 (IQR Capping) 与标准化',
+      targetCont,
+      strategy === 'robust_indicator'
+        ? `对 ${lambdas.size} 个高偏态列拟合 Yeo-Johnson 幂变换 (${lambdaNotes || '无高偏态列'})，再以中位数/IQR 执行 RobustScaler`
+        : `对 ${tradParams.size} 个连续列按 1.5×IQR 边界封顶 (${clipNotes || '无'}) 并做 Z-score 标准化`,
+      strategy === 'robust_indicator'
+        ? `仅在 ${scopeName} 识别 |skew| >= ${guardrails.skewThreshold} 的连续特征压缩长尾，避免粗暴截尾抹杀高风险极值样本；严格跳过 ${roles.binaryCols.length} 个 0/1 二值列与目标列。`
+        : `在 ${scopeName} 基于四分位距限制极端异常值幅度后统一量纲，严格保护二值列与目标列。`,
+      `共变换 ${targetCont.length} 列连续特征 · 更新 ${pushed.changedCells} 处`
+    );
     return {
       ok: true,
       ...pushed,
       detail:
         strategy === 'robust_indicator'
-          ? `仅在 Train 对 ${lambdas.size} 个偏态列拟合 Yeo-Johnson 并执行 RobustScaler，严格保护 ${roles.binaryCols.length} 列二值特征与目标列`
-          : `在 Train 计算分位数对 ${tradParams.size} 列执行 1.5×IQR 截尾与标准缩放`,
+          ? `仅在 ${scopeName} 对 ${lambdas.size} 个偏态列拟合 Yeo-Johnson 并执行 RobustScaler，严格保护 ${roles.binaryCols.length} 列二值特征与目标列`
+          : `在 ${scopeName} 计算分位数对 ${tradParams.size} 列执行 1.5×IQR 异常值封顶与标准缩放`,
+    };
+  }
+
+  private runEncodeCategoricalStep(snap: SnapshotRecord, step: PlanStep, guardrails: GuardrailsConfig) {
+    const tIdx = this.getTargetIndex(snap);
+    const trainIndices = snap.splitTags.map((t, i) => (t === 'train' ? i : -1)).filter((i) => i >= 0);
+    const scopeName = this.splitMode === 'full_table' ? '全表' : 'Train';
+
+    const catCols: Array<{ ci: number; name: string; cats: string[]; freqMap: Map<string, number>; mode: 'ohe' | 'freq' }> = [];
+    for (let ci = 0; ci < snap.columns.length; ci++) {
+      if (ci === tIdx && guardrails.protectTarget) continue;
+      if (snap.colTypes[ci] !== 'str') continue;
+      const counts = new Map<string, number>();
+      let total = 0;
+      for (const r of trainIndices) {
+        const raw = snap.rows[r][ci];
+        if (raw === null || raw === undefined || String(raw).trim() === '') continue;
+        const key = String(raw).trim();
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        total++;
+      }
+      if (counts.size === 0) continue;
+      const sortedCats = Array.from(counts.entries())
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .map((x) => x[0]);
+      const freqMap = new Map<string, number>();
+      counts.forEach((cnt, k) => {
+        const val = total > 0 ? Number((cnt / total).toFixed(4)) : 0;
+        freqMap.set(k, val);
+      });
+      catCols.push({
+        ci,
+        name: snap.columns[ci],
+        cats: sortedCats,
+        freqMap,
+        mode: sortedCats.length <= 12 ? 'ohe' : 'freq',
+      });
+    }
+
+    if (catCols.length === 0) {
+      return {
+        ok: true,
+        version: snap.ver,
+        shapeBefore: [snap.rows.length, snap.columns.length] as [number, number],
+        shapeAfter: [snap.rows.length, snap.columns.length] as [number, number],
+        changedCells: 0,
+        detail: '当前表格无待编码字符串类别列，跳过编码步骤',
+      };
+    }
+
+    const catByCi = new Map(catCols.map((c) => [c.ci, c]));
+    const usedNames = new Set<string>();
+    const newCols: string[] = [];
+    const newTypes: ('num' | 'str')[] = [];
+    const encodedDetails: string[] = [];
+
+    const allocName = (base: string) => {
+      let cand = base.replace(/\s+/g, '_');
+      let k = 2;
+      while (usedNames.has(cand)) {
+        cand = `${base}_${k++}`;
+      }
+      usedNames.add(cand);
+      return cand;
+    };
+
+    // Pre-reserve target and non-encoded columns first so One-Hot columns never collide
+    snap.columns.forEach((col, ci) => {
+      if (!catByCi.has(ci)) usedNames.add(col);
+    });
+
+    const columnGenerators: Array<(row: CellValue[]) => CellValue[]> = [];
+    const colSummaryNames: string[] = [];
+
+    snap.columns.forEach((col, ci) => {
+      const spec = catByCi.get(ci);
+      if (!spec) {
+        newCols.push(col);
+        newTypes.push(snap.colTypes[ci]);
+        columnGenerators.push((row) => [row[ci]]);
+        return;
+      }
+      colSummaryNames.push(col);
+      if (spec.mode === 'ohe') {
+        const oheNames = spec.cats.map((cat) => allocName(`${col}__${cat}`));
+        oheNames.forEach((n) => {
+          newCols.push(n);
+          newTypes.push('num');
+        });
+        encodedDetails.push(`${col}(One-Hot×${spec.cats.length})`);
+        columnGenerators.push((row) => {
+          const val = row[ci] === null || row[ci] === undefined ? '' : String(row[ci]).trim();
+          return spec.cats.map((cat) => (val === cat ? 1 : 0));
+        });
+      } else {
+        const fName = allocName(`${col}__freq`);
+        newCols.push(fName);
+        newTypes.push('num');
+        encodedDetails.push(`${col}(Freq/${spec.cats.length}类)`);
+        columnGenerators.push((row) => {
+          const val = row[ci] === null || row[ci] === undefined ? '' : String(row[ci]).trim();
+          return [spec.freqMap.get(val) ?? 0];
+        });
+      }
+    });
+
+    const newRows: CellValue[][] = snap.rows.map((row) => {
+      const out: CellValue[] = [];
+      for (const gen of columnGenerators) out.push(...gen(row));
+      return out;
+    });
+
+    const pushed = this.pushSnapshot(
+      '类别变量编码 (One-Hot / 频次)',
+      step.code,
+      newCols,
+      newTypes,
+      newRows,
+      [...snap.splitTags],
+      'encode_categorical'
+    );
+    this.recordDecision(
+      pushed.version,
+      'encode_categorical',
+      '类别特征数值编码',
+      colSummaryNames,
+      `完成 ${catCols.length} 个类别列编码：${encodedDetails.join('，')}`,
+      `低中基数（≤12 类）采用 One-Hot 避免引入伪序数关系，高基数（>12 类）转为频次编码防止维度爆炸；词表严格基于 ${scopeName} 拟合，未见类别安全归零。`,
+      `维度 ${pushed.shapeBefore.join('×')} → ${pushed.shapeAfter.join('×')}`
+    );
+    return {
+      ok: true,
+      ...pushed,
+      detail: `已完成 ${catCols.length} 个类别列编码 (${encodedDetails.join('，')})，矩阵变为 ${pushed.shapeAfter[0]}×${pushed.shapeAfter[1]}`,
     };
   }
 
@@ -1207,11 +1495,31 @@ export class DatumSnapshotEngine {
       applied = true;
     }
 
+    if (/get_dummies|OneHotEncoder|encode_cat/i.test(src)) {
+      return this.runEncodeCategoricalStep(snap, {
+        id: 'custom_encode',
+        title: title || '类别变量编码',
+        desc: '',
+        checked: true,
+        code: src,
+        stepKind: 'encode_categorical',
+      }, guardrails);
+    }
+
     if (!applied) {
       return { ok: false, errorMsg: '沙箱仅支持标准 pandas/sklearn 变换函数，或请使用建议方案步骤执行。' };
     }
 
     const pushed = this.pushSnapshot(title || '数据变换', src, cols, colTypes, rows, tags, 'custom_python');
+    this.recordDecision(
+      pushed.version,
+      'custom_python',
+      title || '自定义脚本变换',
+      cols.slice(0, 8),
+      `执行自定义 Python 沙箱变换：${src.split('\n')[0].slice(0, 120)}`,
+      '按用户/大模型指令执行自定义可验证算子，并通过目标列与二值列护栏校验。',
+      `维度 ${pushed.shapeBefore.join('×')} → ${pushed.shapeAfter.join('×')}，变更 ${pushed.changedCells} 处`
+    );
     return { ok: true, ...pushed };
   }
 
@@ -1268,6 +1576,8 @@ export class DatumSnapshotEngine {
     return {
       filename: this.filename,
       currentIdx: this.currentIdx,
+      splitMode: this.splitMode,
+      decisionCount: this.getDecisionLog().length,
       targetCol: this.targetCol,
       taskType: this.taskType,
       snapshots: this.snapshots.map((s) => ({
@@ -1427,8 +1737,10 @@ export class DatumSnapshotEngine {
       return vals.length ? quantileSorted([...vals].sort((a, b) => a - b), 0.5) : 0;
     });
 
-    // Mutate a cloned copy of test rows wildly (1e5 scale shift, nulls, unseen categories, reversed)
-    const poisonedTest = testIndices
+    // Mutate a cloned copy of test rows wildly (or sample rows in full_table mode)
+    const targetProbeIndices =
+      testIndices.length > 0 ? testIndices : sc.rows.slice(0, Math.min(32, sc.rows.length)).map((_, i) => i);
+    const poisonedTest = targetProbeIndices
       .map((ri, k) =>
         sc.rows[ri].map((v, ci) => {
           if (ci === tIdx) return v;
@@ -1439,7 +1751,7 @@ export class DatumSnapshotEngine {
       )
       .reverse();
 
-    // Verify transform using frozen train medians produces 0 NaN / 0 Inf and train medians are untouched
+    // Verify transform using frozen medians produces 0 NaN / 0 Inf and train params are untouched
     let nanCount = 0;
     let infCount = 0;
     for (const row of poisonedTest) {
@@ -1459,13 +1771,18 @@ export class DatumSnapshotEngine {
     });
     const trainParamsIntact = JSON.stringify(trainMediansBefore) === JSON.stringify(trainMediansAfter);
 
+    const scopeNote =
+      this.splitMode === 'full_table'
+        ? `（整表模式抽检 ${poisonedTest.length} 行对抗扰动）`
+        : `对全部 ${poisonedTest.length} 行测试集施加 ×100,000 尺度偏移、注入空值、未见类别并倒序后`;
+
     return {
-      passed: poisonedTest.length === testIndices.length && nanCount === 0 && infCount === 0 && trainParamsIntact,
+      passed: poisonedTest.length === targetProbeIndices.length && nanCount === 0 && infCount === 0 && trainParamsIntact,
       mutatedTestRows: poisonedTest.length,
       nanCount,
       infCount,
       trainParamsIntact,
-      note: `对全部 ${poisonedTest.length} 行测试集施加 ×100,000 尺度偏移、注入空值、未见类别并倒序后，冻结管线输出零 NaN/Inf，训练集统计参数保持逐比特不变。`,
+      note: `${scopeNote}，冻结管线输出零 NaN/Inf，已拟合统计参数保持逐比特不变。`,
     };
   }
 
@@ -1550,27 +1867,33 @@ export class DatumSnapshotEngine {
 
     const lines = [
       '# ============================================================',
-      `# Datum Leakage-Free Preprocessing Pipeline · ${fn}`,
-      `# Active Version: ${cur.ver} | Strategy: ${strategy}`,
-      '# Strict boundary: split FIRST -> fit(X_train) -> transform(X_test)',
+      `# Datum Agentic Preprocessing Pipeline · ${fn}`,
+      `# Active Version: ${cur.ver} | Mode: ${this.splitMode} | Strategy: ${strategy}`,
+      this.splitMode === 'ml_split'
+        ? '# Strict boundary: split FIRST -> fit(X_train) -> transform(X_test)'
+        : '# Full-table cleaning mode -> outputs cleaned_dataset.csv + report.txt',
       '# ============================================================',
       'import numpy as np',
       'import pandas as pd',
-      'from sklearn.model_selection import train_test_split',
+      ...(this.splitMode === 'ml_split' ? ['from sklearn.model_selection import train_test_split'] : []),
       'from sklearn.impute import SimpleImputer',
-      'from sklearn.preprocessing import PowerTransformer, RobustScaler, StandardScaler',
+      'from sklearn.preprocessing import OneHotEncoder, PowerTransformer, RobustScaler, StandardScaler',
       '',
       loader,
       `TARGET_COL = ${JSON.stringify(this.targetCol)}`,
       `EXTRA_NULLS = ${JSON.stringify(this.extraNullTokens)}`,
       `DROP_COLS = ${JSON.stringify(dropped)}`,
       '',
-      'X = df.drop(columns=[TARGET_COL])',
-      'y = df[TARGET_COL]',
-      this.taskType === 'classification'
-        ? 'X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=42, stratify=y)'
-        : 'X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=42)',
-      '',
+      ...(this.splitMode === 'ml_split'
+        ? [
+            'X = df.drop(columns=[TARGET_COL])',
+            'y = df[TARGET_COL]',
+            this.taskType === 'classification'
+              ? 'X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=42, stratify=y)'
+              : 'X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=42)',
+            '',
+          ]
+        : ['df_clean = df.copy()', '']),
     ];
 
     for (let i = 1; i <= this.currentIdx; i++) {
@@ -1581,11 +1904,118 @@ export class DatumSnapshotEngine {
     }
     if (this.currentIdx === 0) {
       lines.push('# 尚未执行预处理变换步骤');
+    } else if (this.splitMode === 'full_table') {
+      lines.push('df.to_csv("cleaned_dataset.csv", index=False)');
     } else {
       lines.push('X_train.to_csv("X_train_clean.csv", index=False)');
       lines.push('X_test.to_csv("X_test_clean.csv", index=False)');
     }
     return lines.join('\n');
+  }
+
+  public buildPlainTextReport(strategy: StrategyPreference = 'robust_indicator'): string {
+    const s0 = this.snapshots[0];
+    const sc = this.getCurrentSnap();
+    const audit = this.getAuditBundle();
+    const decisions = this.getDecisionLog();
+    const trainIdx0 = s0.splitTags.map((t, i) => (t === 'train' ? i : -1)).filter((i) => i >= 0);
+    const trainIdx1 = sc.splitTags.map((t, i) => (t === 'train' ? i : -1)).filter((i) => i >= 0);
+
+    const countMetrics = (snap: SnapshotRecord, indices: number[]) => {
+      let missing = 0;
+      for (const r of indices) {
+        for (const v of snap.rows[r]) if (v === null) missing++;
+      }
+      const seen = new Set<string>();
+      let dups = 0;
+      for (const r of indices) {
+        const k = JSON.stringify(snap.rows[r]);
+        if (seen.has(k)) dups++;
+        else seen.add(k);
+      }
+      return { missing, dups };
+    };
+    const m0 = countMetrics(s0, trainIdx0);
+    const mc = countMetrics(sc, trainIdx1);
+
+    const modeDesc =
+      this.splitMode === 'full_table'
+        ? '整表直接清洗模式 (Single-Table Direct Cleaning -> cleaned_dataset.csv)'
+        : '严格防泄露 ML 模式 (75% Train / 25% Test 先切分后拟合)';
+    const stratDesc =
+      strategy === 'robust_indicator'
+        ? '缺失指示符 (__is_missing) + Yeo-Johnson + RobustScaler 稳健变换'
+        : '1.5×IQR 异常值封顶 (Outlier Capping) + StandardScaler';
+
+    const lines: string[] = [
+      '========================================================================',
+      '               Datum 智能数据预处理决策报告 (report.txt)',
+      '========================================================================',
+      `数据集文件   : ${this.filename}`,
+      `当前快照版本 : ${sc.ver} (${sc.title})`,
+      `运行工作模式 : ${modeDesc}`,
+      `统计学策略   : ${stratDesc}`,
+      `目标预测列   : ${this.targetCol || '无 (全特征直接清洗)'}${this.targetCol ? ` (${this.taskType})` : ''}`,
+      '------------------------------------------------------------------------',
+      '',
+      '[一、质量体检前后对比]',
+      `1. 矩阵规模变化 : ${s0.rows.length} 行 × ${s0.columns.length} 列  -->  ${sc.rows.length} 行 × ${sc.columns.length} 列`,
+      this.splitMode === 'ml_split'
+        ? `2. 数据集防泄露切分 : Train ${trainIdx1.length} 行 / Test ${sc.rows.length - trainIdx1.length} 行 (Test 全程零删行、零统计泄露)`
+        : `2. 整表样本计数 : ${sc.rows.length} 行（全表统一去重并拟合变换）`,
+      `3. 缺失单元格数量 : ${m0.missing} 个  -->  ${mc.missing} 个`,
+      `4. 完全重复样本数 : ${m0.dups} 行  -->  ${mc.dups} 行`,
+      `5. 分布漂移审计   : 目标分布漂移 Δ = ${audit?.targetDriftAbs ?? 0} | 特征均值 PSI = ${audit?.meanPsi ?? 0}`,
+      '',
+      '[二、为什么这样处理？逐步决策日志 (Decision Rationale)]',
+    ];
+
+    if (decisions.length === 0) {
+      lines.push('当前仅停留在原始快照 v0，尚未执行任何预处理动作。');
+    } else {
+      decisions.forEach((d, idx) => {
+        lines.push(`${idx + 1}. [${d.version}] ${d.stageTitle}`);
+        lines.push(`   - 涉及字段 : ${d.targetColumns.length ? d.targetColumns.slice(0, 12).join(', ') + (d.targetColumns.length > 12 ? ` 等 ${d.targetColumns.length} 列` : '') : '全表 / 无特定列'}`);
+        lines.push(`   - 执行动作 : ${d.action}`);
+        lines.push(`   - 决策原因 : ${d.rationale}`);
+        lines.push(`   - 量化结果 : ${d.metrics}`);
+      });
+    }
+
+    lines.push('');
+    lines.push('[三、高风险 / 冗余列拦截审计]');
+    const droppedRows = (audit?.leakageRows || []).filter((l) => l.dropped);
+    if (droppedRows.length === 0) {
+      lines.push('- 未拦截或删除任何业务特征列。');
+    } else {
+      droppedRows.forEach((l) => {
+        lines.push(`- 已拦截列 "${l.column}" [${l.role}]：${l.reason}`);
+      });
+    }
+
+    lines.push('');
+    lines.push('[四、双轨交付产物清单]');
+    lines.push(
+      this.splitMode === 'full_table'
+        ? '1. 标准化清洗数据集 : cleaned_dataset.csv / .xlsx（已消除黑盒乱象，可直接投入下游分析或建模）'
+        : '1. 防泄露标准化数据集 : 完整视图（含 train/test 标签）及独立的 X_train_clean.csv / X_test_clean.csv'
+    );
+    lines.push('2. 人类可读决策报告 : report.txt（逐步解释缺失值、去重、日期、异常值、类别编码决策依据）');
+    lines.push('3. 可独立复现脚本   : preprocess_pipeline.py（脱离智能体亦可独立运行）');
+    lines.push('========================================================================');
+
+    return lines.join('\n');
+  }
+
+  public getSplitRecords(): { columns: string[]; trainRows: CellValue[][]; testRows: CellValue[][] } {
+    const cur = this.getCurrentSnap();
+    const trainRows: CellValue[][] = [];
+    const testRows: CellValue[][] = [];
+    cur.rows.forEach((row, i) => {
+      if (cur.splitTags[i] === 'test') testRows.push([...row]);
+      else trainRows.push([...row]);
+    });
+    return { columns: [...cur.columns], trainRows, testRows };
   }
 
   public buildMarkdownReport(): string {

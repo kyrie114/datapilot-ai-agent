@@ -147,7 +147,62 @@ const rb = engine.rollbackSnapshot('v0');
 assert.equal(rb.ok, true, 'Rollback to v0 must succeed');
 assert.equal(engine.getMetaBundle()?.currentIdx, 0, 'After rollback to v0 currentIdx must be 0');
 
+// Verify ml_split categorical encoding + report.txt on holdout_02_euro_churn
+const holdoutChurn = datasets.find((d) => d.id === 'holdout_02_euro_churn');
+assert.ok(holdoutChurn, 'holdout_02_euro_churn must exist');
+const mlEng = new DatumSnapshotEngine();
+const mlLoad = mlEng.loadFromRawCsv(`${holdoutChurn.id}.csv`, holdoutChurn.rawCsv, holdoutChurn.targetCol, holdoutChurn.taskType, 'ml_split');
+assert.equal(mlLoad.ok, true);
+const mlProfile = mlEng.inspectDataset(guardrails.skewThreshold);
+assert.ok(mlProfile.roles.categoricalCols.length > 0, 'Churn dataset should have categorical columns before encoding');
+const mlPlan = mlEng.buildSuggestedPlan(mlProfile, 'robust_indicator', guardrails);
+assert.ok(mlPlan.some((s) => s.stepKind === 'encode_categorical'), 'Plan must propose encode_categorical step');
+for (const step of mlPlan) {
+  const er = mlEng.executePlanStep(step, guardrails, 'robust_indicator');
+  assert.equal(er.ok, true, `ML step ${step.id} failed: ${er.errorMsg}`);
+}
+const mlMeta = mlEng.getMetaBundle()!;
+assert.equal(mlMeta.roles.categoricalCols.length, 0, 'After encode_categorical zero non-target categorical cols should remain');
+assert.ok(mlMeta.decisionCount >= 3, 'Decision log must record multi-step rationales');
+const mlAdv = mlEng.runAdversarialTest();
+assert.equal(mlAdv.passed, true, `Encoded ML adversarial test failed: ${mlAdv.note}`);
+const mlReportTxt = mlEng.buildPlainTextReport('robust_indicator');
+assert.ok(mlReportTxt.includes('[二、为什么这样处理？逐步决策日志'), 'report.txt must include decision rationale section');
+
+// Verify full_table direct cleaning mode WITHOUT targetCol + traditional IQR capping + One-Hot encoding
+const syntheticCsv = [
+  'name,city,age,spend,signup_date',
+  'Alice,Beijing,25,120.5,2024-01-05',
+  'Bob,Shanghai,29,140.0,2024/02/11',
+  'Alice,Beijing,25,120.5,2024-01-05',
+  'Charlie,Beijing,NA,999999.0,2024-03-19',
+  'Diana,Shenzhen,31,135.2,2024-04-02',
+  'Evan,Guangzhou,27,128.4,2024-05-10',
+  'Frank,Chengdu,34,142.1,2024-06-15',
+].join('\n');
+const fullEng = new DatumSnapshotEngine();
+const fullLoad = fullEng.loadFromRawCsv('synthetic_full.csv', syntheticCsv, '', 'classification', 'full_table');
+assert.equal(fullLoad.ok, true, `full_table load failed: ${fullLoad.error}`);
+const fullProfile = fullEng.inspectDataset(1.5);
+assert.equal(fullProfile.testRows, 0, 'full_table mode must keep all rows in train/full pool');
+assert.ok(fullProfile.trainDuplicates >= 1, 'Synthetic data duplicate row must be detected');
+const fullPlan = fullEng.buildSuggestedPlan(fullProfile, 'traditional', guardrails);
+assert.ok(fullPlan.some((s) => s.stepKind === 'encode_categorical'), 'full_table plan must include encode_categorical');
+for (const step of fullPlan) {
+  const er = fullEng.executePlanStep(step, guardrails, 'traditional');
+  assert.equal(er.ok, true, `full_table step ${step.id} failed: ${er.errorMsg}`);
+}
+const fullMeta = fullEng.getMetaBundle()!;
+assert.equal(fullMeta.splitMode, 'full_table');
+assert.equal(fullMeta.roles.categoricalCols.length, 0, 'full_table must encode categoricals into numeric columns');
+assert.equal(fullMeta.snapshots[fullMeta.currentIdx].shape[0], 6, 'full_table dedup must remove the 1 duplicate row (7 -> 6)');
+assert.equal(fullEng.runAdversarialTest().passed, true);
+const fullReportTxt = fullEng.buildPlainTextReport('traditional');
+assert.ok(fullReportTxt.includes('整表直接清洗模式'), 'report.txt must identify full_table mode');
+assert.ok(fullReportTxt.includes('IQR') || fullReportTxt.includes('封顶'), 'report.txt must explain outlier capping rationale');
+assert.ok(fullEng.buildReproducibleScript('traditional').includes('cleaned_dataset.csv'), 'full_table script must write cleaned_dataset.csv');
+
 console.log(
-  `[OK] DatumSnapshotEngine verified (${holdoutEr.id}: ingestionRepaired=true, plan=${plan.length} steps -> ${latestVer}, guardrails=PASS, adv=PASS, rollback=v0)`
+  `[OK] DatumSnapshotEngine verified (${holdoutEr.id}: plan=${plan.length} -> ${latestVer}; ${holdoutChurn.id}: encode_categorical + report.txt; full_table: 7->6 dedup + IQR capping + OHE)`
 );
-console.log(`ALL ${passed}/${datasets.length} STATELESS DATASETS + SNAPSHOT ENGINE VERIFIED!`);
+console.log(`ALL ${passed}/${datasets.length} STATELESS DATASETS + DUAL-MODE SNAPSHOT ENGINE VERIFIED!`);
