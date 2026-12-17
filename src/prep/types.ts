@@ -18,6 +18,7 @@ export type InferredRole =
   | 'id'
   | 'constant'
   | 'datetime'
+  | 'composite_pair'
   | 'numeric_clean'
   | 'numeric_dirty'
   | 'categorical'

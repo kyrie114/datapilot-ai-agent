@@ -478,8 +478,8 @@ export async function runLocalDiagnosticTurn(
       ? `- **整表直接清洗模式**：全表共 \`${profile.trainRows}\` 行，完成后可一键下载 \`cleaned_dataset.csv\` 与决策报告 \`report.txt\`。`
       : `- **防泄露切分**：已完成 \`75% / 25%\` 随机切分（Train \`${profile.trainRows}\` 行 / Test \`${profile.testRows}\` 行），后续统计拟合绝不触碰 Test。`,
     profile.ingestionRepaired ? `- **摄入自修复**：自动修通未见文件格式（${profile.ingestionPatches.join('；')}）。` : '',
-    profile.dirtyNumericCols.length || profile.dirtyDatetimeCols.length
-      ? `- **格式与日期清洗**：发现 \`${profile.dirtyNumericCols.length}\` 个混合单位/伪空值数值列、\`${profile.dirtyDatetimeCols.length}\` 个混排日期列。`
+    profile.dirtyNumericCols.length || profile.dirtyDatetimeCols.length || profile.compositePairCols.length
+      ? `- **格式与复合列清洗**：发现 \`${profile.dirtyNumericCols.length}\` 个混合单位/伪空值数值列、\`${profile.dirtyDatetimeCols.length}\` 个混排日期列${profile.compositePairCols.length ? `、\`${profile.compositePairCols.length}\` 个复合数值对列 (${profile.compositePairCols.map((c) => `\`${c}\``).join('、')})` : ''}。`
       : '',
     leakText ? `- **冗余/泄露拦截**：捕获 ${leakText}。` : '- **冗余/泄露检查**：未发现高风险单变量泄露或常量列。',
     mnarText ? `- **信息性缺失 (MNAR)**：${mnarText} 的缺失状态与目标列 \`${profile.targetCol}\` 显著相关，建议保留 \`__is_missing\` 二值信号。` : '',

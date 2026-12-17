@@ -162,6 +162,7 @@ export interface DatasetInspection {
   roles: RolesSummary;
   dirtyNumericCols: string[];
   dirtyDatetimeCols: string[];
+  compositePairCols: string[];
   missingCols: Array<{ col: string; missing: number; pct: number }>;
   nearConstantCols: Array<{ col: string; dominantPct: number }>;
   highlySkewedCols: Array<{

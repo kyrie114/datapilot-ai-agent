@@ -4,7 +4,7 @@ import { ArtifactPane } from './components/datum/ArtifactPane';
 import { ChatThread } from './components/datum/ChatThread';
 import { ComposerCard } from './components/datum/ComposerCard';
 import { SettingsModal } from './components/datum/SettingsModal';
-import { DatumPrismMark, Sidebar } from './components/datum/Sidebar';
+import { Sidebar } from './components/datum/Sidebar';
 import workbenchDatasetsRaw from './data/workbench_datasets.json';
 import {
   DEFAULT_SYSTEM_PROMPT,
@@ -141,6 +141,7 @@ export function App() {
   const [artifactTab, setArtifactTab] = useState<ArtifactTab>('viz');
   const [vizCol, setVizCol] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cardDragOver, setCardDragOver] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
   const [toastShow, setToastShow] = useState(false);
 
@@ -453,8 +454,8 @@ export function App() {
     };
     const prompt =
       ds.group === 'holdout'
-        ? `加载 Holdout 脏表「${ds.name}」，请自动检测修复分号/脏格式，完成 Train 侧剖析并拟定防泄露预处理方案。`
-        : `加载示例数据集「${ds.name}」，扫描 Train 侧数据画像、缺失模式与泄露风险并给出预处理计划。`;
+        ? `加载未知格式脏表「${ds.name}」，请自动探测分隔符、表头与混合格式，完成体检并拟定预处理方案。`
+        : `加载测试数据集「${ds.name}」，扫描字段角色、缺失模式与泄露风险并生成动态预处理方案。`;
     void sendMessage(prompt, staged);
   };
 
@@ -634,12 +635,15 @@ export function App() {
                   </span>
                 </>
               ) : (
-                <span className="dim">无数据集 · 支持上传 .csv / .xlsx 或直接点击示例</span>
+                <span className="dim">面向任意领域的表格预处理工作台</span>
               )}
             </div>
           </div>
 
           <div className="topbar-right">
+            {!meta && (
+              <span className="topline-edition mono">通用引擎 / 2026 · 双轨交付 ✓</span>
+            )}
             {meta && (
               <button
                 type="button"
@@ -660,59 +664,159 @@ export function App() {
           <div className="chat-column">
             {!inChat ? (
               <div className="welcome-stage">
-                <div className="welcome-inner">
-                  <div className="welcome-header">
-                    <div className="welcome-emblem">
-                      <DatumPrismMark size={22} />
+                <div className="welcome-container">
+                  <div className="hero">
+                    <div className="hero-copy">
+                      <div className="eyebrow">
+                        <span className="orange-line" aria-hidden="true" />
+                        <span>LESS GUESSWORK. CLEANER DATA.</span>
+                      </div>
+                      <h1 className="welcome-title">
+                        任意表格，
+                        <br />
+                        <span className="hero-emphasis">有迹可循。</span>
+                        <span className="hero-asterisk" aria-hidden="true">✳</span>
+                      </h1>
+                      <p className="hero-description">
+                        从任意 CSV / Excel 的第一眼，到双轨可复现的每一列。
+                        <br />
+                        自动适配未知字段与复合格式，严格防泄露，每一步清洗都能看到依据。
+                      </p>
+
+                      <div className="hero-composer-wrap">
+                        <ComposerCard
+                          value={welcomeInput}
+                          placeholder="拖拽或上传任意 CSV / Excel，或描述清洗需求（例：检查泄露列、拆分复合数值、整表清洗并导出 report.txt）…"
+                          rows={2}
+                          stagedFile={stagedFile}
+                          config={config}
+                          isRunning={isRunning}
+                          onChange={setWelcomeInput}
+                          onSend={() => void sendMessage(welcomeInput)}
+                          onStop={() => abortRef.current?.abort()}
+                          onTriggerUpload={() => fileInputRef.current?.click()}
+                          onDropFile={(f) => void handleFileUpload(f)}
+                          onRemoveStaged={() => setStagedFile(null)}
+                          onSwitchSheet={handleSwitchSheet}
+                          onChangeStagedTarget={(targetCol) =>
+                            setStagedFile((prev) => (prev ? { ...prev, targetCol } : prev))
+                          }
+                          onChangeStagedTask={(taskType) =>
+                            setStagedFile((prev) => (prev ? { ...prev, taskType } : prev))
+                          }
+                          onOpenSettings={() => setSettingsOpen(true)}
+                        />
+                      </div>
+
+                      <div className="hero-topics" aria-label="能力概览">
+                        <span>自动类型剖析</span>
+                        <span>防泄露 75/25</span>
+                        <span>复合字段拆解</span>
+                        <span>CSV + report.txt</span>
+                      </div>
                     </div>
-                    <h1 className="welcome-title">想先从哪张脏表开始清洗？</h1>
+
+                    <div
+                      className={`download-card ${cardDragOver ? 'dragover' : ''}`}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setCardDragOver(true);
+                      }}
+                      onDragLeave={() => setCardDragOver(false)}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        setCardDragOver(false);
+                        const f = e.dataTransfer?.files?.[0];
+                        if (f) void handleFileUpload(f);
+                      }}
+                    >
+                      <div className="download-card-top">
+                        <span className="label-caps">先把数据带进来</span>
+                        <span className="version-pill">通用引擎 v2</span>
+                      </div>
+
+                      <div className="file-visual">
+                        <div className="file-sheet" aria-hidden="true">
+                          <span className="file-corner" />
+                          <div className="file-type">
+                            DATA<span>.csv</span>
+                          </div>
+                          <div className="file-lines">
+                            <i />
+                            <i />
+                            <i />
+                          </div>
+                          <span className="file-spark">✳</span>
+                        </div>
+                        <span className="file-caption">支持多 Sheet Excel · UTF-8 / GB18030 · 任意列名</span>
+                      </div>
+
+                      <h2>上传任意本地数据集</h2>
+                      <p>
+                        不绑定任何特定数据格式。自动探测分隔符、复合数值对（如 a/b）、混合日期与字符串标签。
+                      </p>
+
+                      <button
+                        type="button"
+                        className="button button--orange download-primary"
+                        onClick={() => fileInputRef.current?.click()}
+                      >
+                        <span>上传本地 CSV / Excel</span>
+                        <span className="button-extension">.csv / .xlsx</span>
+                      </button>
+
+                      <div className="download-meta">
+                        <span>免 Key 直接可用</span>
+                        <button type="button" className="text-link-inline" onClick={() => setSettingsOpen(true)}>
+                          切换整表 / 75:25 模式
+                        </button>
+                      </div>
+
+                      <div className="quick-try-block">
+                        <div className="quick-try-label">或点选异构脏表快速验证泛化能力</div>
+                        <div className="quick-pills">
+                          <button
+                            type="button"
+                            className="quick-pill"
+                            onClick={() => handleQuickSample('holdout_01_er_semicolon')}
+                          >
+                            分号与前置脏表头 (295×11)
+                          </button>
+                          <button
+                            type="button"
+                            className="quick-pill"
+                            onClick={() => handleQuickSample('clinical_aki_dirty')}
+                          >
+                            高维含事后泄露表 (271×51)
+                          </button>
+                          <button
+                            type="button"
+                            className="quick-pill"
+                            onClick={() => handleQuickSample('house_price_dirty')}
+                          >
+                            回归偏态缺失表 (325×16)
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
-                  <ComposerCard
-                    value={welcomeInput}
-                    placeholder="上传 CSV / Excel 表格，或描述清洗需求（例：检查泄露列、保留缺失指示符、稳健处理偏态）…"
-                    rows={3}
-                    stagedFile={stagedFile}
-                    config={config}
-                    isRunning={isRunning}
-                    onChange={setWelcomeInput}
-                    onSend={() => void sendMessage(welcomeInput)}
-                    onStop={() => abortRef.current?.abort()}
-                    onTriggerUpload={() => fileInputRef.current?.click()}
-                    onDropFile={(f) => void handleFileUpload(f)}
-                    onRemoveStaged={() => setStagedFile(null)}
-                    onSwitchSheet={handleSwitchSheet}
-                    onChangeStagedTarget={(targetCol) =>
-                      setStagedFile((prev) => (prev ? { ...prev, targetCol } : prev))
-                    }
-                    onChangeStagedTask={(taskType) =>
-                      setStagedFile((prev) => (prev ? { ...prev, taskType } : prev))
-                    }
-                    onOpenSettings={() => setSettingsOpen(true)}
-                  />
-
-                  <div className="quick-pills">
-                    <button
-                      type="button"
-                      className="quick-pill"
-                      onClick={() => handleQuickSample('clinical_aki_dirty')}
-                    >
-                      示例 · 临床 AKI 脏表 (271×51 · 含泄露)
-                    </button>
-                    <button
-                      type="button"
-                      className="quick-pill"
-                      onClick={() => handleQuickSample('holdout_01_er_semicolon')}
-                    >
-                      示例 · 急诊分号脏表 (Holdout · 自修复)
-                    </button>
-                    <button
-                      type="button"
-                      className="quick-pill"
-                      onClick={() => handleQuickSample('house_price_dirty')}
-                    >
-                      示例 · 房价回归脏表 (325×16)
-                    </button>
+                  <div className="intro-strip">
+                    <p>
+                      <span className="strip-icon" aria-hidden="true">⊞</span>
+                      <strong>适配任意数据集</strong>
+                      <span>零硬编码字段名，自动拆解复合列与编码字符标签</span>
+                    </p>
+                    <p>
+                      <span className="strip-icon" aria-hidden="true">◎</span>
+                      <strong>严格防泄露 / 整表双模</strong>
+                      <span>75:25 先切分后拟合，或一键整表标准化输出</span>
+                    </p>
+                    <p>
+                      <span className="strip-icon" aria-hidden="true">⌘</span>
+                      <strong>带走数据集与决策依据</strong>
+                      <span>双轨导出 cleaned.csv + report.txt + 可独立运行脚本</span>
+                    </p>
                   </div>
                 </div>
               </div>

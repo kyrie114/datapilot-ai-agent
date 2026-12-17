@@ -205,4 +205,51 @@ assert.ok(fullEng.buildReproducibleScript('traditional').includes('cleaned_datas
 console.log(
   `[OK] DatumSnapshotEngine verified (${holdoutEr.id}: plan=${plan.length} -> ${latestVer}; ${holdoutChurn.id}: encode_categorical + report.txt; full_table: 7->6 dedup + IQR capping + OHE)`
 );
-console.log(`ALL ${passed}/${datasets.length} STATELESS DATASETS + DUAL-MODE SNAPSHOT ENGINE VERIFIED!`);
+
+// Universal dataset adaptation checks on real external archive CSVs (if present)
+const archiveDir = path.resolve(process.cwd(), '../archive');
+const sleepCsvPath = path.join(archiveDir, 'Sleep_health_and_lifestyle_dataset.csv');
+if (fs.existsSync(sleepCsvPath)) {
+  const sleepRaw = fs.readFileSync(sleepCsvPath, 'utf-8');
+  const sleepEng = new DatumSnapshotEngine();
+  const sLoad = sleepEng.loadFromRawCsv('Sleep_health_and_lifestyle_dataset.csv', sleepRaw, '', 'classification', 'full_table');
+  assert.equal(sLoad.ok, true, `Sleep CSV load failed: ${sLoad.error}`);
+  const sProf = sleepEng.inspectDataset(1.5);
+  assert.ok(sProf.compositePairCols.includes('Blood Pressure'), 'Sleep dataset must auto-detect Blood Pressure as composite_pair');
+  assert.ok(sProf.roles.idCols.includes('Person ID'), 'Sleep dataset must auto-detect Person ID as id');
+  const sPlan = sleepEng.buildSuggestedPlan(sProf, 'robust_indicator', guardrails);
+  for (const st of sPlan) {
+    const er = sleepEng.executePlanStep(st, guardrails, 'robust_indicator');
+    assert.equal(er.ok, true, `Sleep step ${st.id} failed: ${er.errorMsg}`);
+  }
+  const sMeta = sleepEng.getMetaBundle()!;
+  assert.ok(sMeta.columns.includes('blood_pressure__part1'), 'Composite Blood Pressure must split into blood_pressure__part1');
+  assert.ok(sMeta.columns.includes('blood_pressure__part2'), 'Composite Blood Pressure must split into blood_pressure__part2');
+  assert.ok(!sMeta.columns.includes('Person ID'), 'Person ID must be dropped');
+  assert.equal(sMeta.roles.categoricalCols.length, 0, 'All categorical columns in Sleep CSV must be encoded');
+  assert.equal(sleepEng.runAdversarialTest().passed, true);
+  console.log(`[OK] Universal Sleep CSV verified (374 rows, composite split + ID drop + OHE -> ${sMeta.columns.length} cols)`);
+}
+
+const depCsvPath = path.join(archiveDir, 'Student_Depression_Dataset.csv');
+if (fs.existsSync(depCsvPath)) {
+  const depRaw = fs.readFileSync(depCsvPath, 'utf-8');
+  const depEng = new DatumSnapshotEngine();
+  const dLoad = depEng.loadFromRawCsv('Student_Depression_Dataset.csv', depRaw, 'Depression', 'classification', 'ml_split');
+  assert.equal(dLoad.ok, true, `Student Depression CSV load failed: ${dLoad.error}`);
+  const dProf = depEng.inspectDataset(1.5);
+  assert.ok(dProf.trainRows > 3000 && dProf.testRows > 1000, '75/25 split must cover 4464 rows');
+  const dPlan = depEng.buildSuggestedPlan(dProf, 'robust_indicator', guardrails);
+  for (const st of dPlan) {
+    const er = depEng.executePlanStep(st, guardrails, 'robust_indicator');
+    assert.equal(er.ok, true, `Depression step ${st.id} failed: ${er.errorMsg}`);
+  }
+  const dMeta = depEng.getMetaBundle()!;
+  assert.equal(dMeta.roles.categoricalCols.length, 0);
+  const dAudit = depEng.getAuditBundle()!;
+  assert.ok(dAudit.targetDriftAbs <= 0.05, 'String binary target Depression must have zero/minimal drift');
+  assert.equal(depEng.runAdversarialTest().passed, true);
+  console.log(`[OK] Universal Student Depression CSV verified (4464 rows, string target='Depression' -> ${dMeta.columns.length} cols, adv=PASS)`);
+}
+
+console.log(`ALL ${passed}/${datasets.length} STATELESS DATASETS + DUAL-MODE & UNIVERSAL ENGINE VERIFIED!`);

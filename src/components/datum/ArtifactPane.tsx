@@ -269,7 +269,7 @@ export function ArtifactPane({
   return (
     <aside className={`artifact-pane ${open ? 'open' : ''}`}>
       <div className="artifact-header">
-        <div className="artifact-tabs" role="tablist">
+        <div className="segmented artifact-segmented" role="tablist">
           {(
             [
               ['viz', '分布'],
@@ -282,6 +282,7 @@ export function ArtifactPane({
             <button
               key={id}
               type="button"
+              aria-pressed={activeTab === id}
               className={`artifact-tab ${activeTab === id ? 'active' : ''}`}
               onClick={() => onChangeTab(id)}
             >
@@ -538,27 +539,29 @@ export function ArtifactPane({
           </div>
         )}
 
-        {/* Panel 3: Reproducible Python Script */}
+        {/* Panel 3: Reproducible Python Script (Dark Fieldnotes Code Panel) */}
         {activeTab === 'code' && (
           <div key={`code-${curVer}`} className="artifact-panel">
-            <div className="artifact-toolbar">
-              <span className="mono" style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                preprocess_pipeline.py · {curVer}
-              </span>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button type="button" className="btn-quiet" onClick={handleCopyCode}>
-                  复制
-                </button>
-                <button
-                  type="button"
-                  className="btn-quiet"
-                  onClick={() => downloadBlob('preprocess_pipeline.py', codeText, 'text/x-python;charset=utf-8')}
-                >
-                  下载
-                </button>
+            <div className="code-shell">
+              <div className="code-shell-header">
+                <span className="mono" style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                  &lt;/&gt; preprocess_pipeline.py · {curVer}
+                </span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button type="button" className="btn-quiet" onClick={handleCopyCode}>
+                    复制代码
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-quiet"
+                    onClick={() => downloadBlob('preprocess_pipeline.py', codeText, 'text/x-python;charset=utf-8')}
+                  >
+                    下载 .py
+                  </button>
+                </div>
               </div>
+              <pre className="code-viewer code-viewer--dark">{codeText}</pre>
             </div>
-            <pre className="code-viewer">{codeText}</pre>
           </div>
         )}
 

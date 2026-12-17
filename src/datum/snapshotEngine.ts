@@ -37,7 +37,59 @@ const UNIX_EPOCH_RE = /^(1[4-9]\d{8}|20\d{8})(\.\d+)?$/;
 const SCI_NUM_RE = /([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/;
 const THOUSAND_COMMA_RE = /(?<=\d),(?=\d{3}(?:\D|$))/g;
 const EU_DECIMAL_COMMA_RE = /^\D*[+-]?\d+,\d{1,3}\D*$/;
+const COMPOSITE_PAIR_RE = /^\s*([+-]?\d+(?:\.\d+)?)\s*\/\s*([+-]?\d+(?:\.\d+)?)\s*$/;
 const HAS_DIGIT_RE = /\d/;
+
+function rowKey(row: CellValue[]): string {
+  return row.map((v) => (v === null || v === undefined ? '' : String(v))).join('\x1f');
+}
+
+function sampleIndices(indices: number[], maxCount = 2500): number[] {
+  if (indices.length <= maxCount) return indices;
+  const out: number[] = [];
+  const step = indices.length / maxCount;
+  for (let i = 0; i < maxCount; i++) {
+    out.push(indices[Math.min(indices.length - 1, Math.floor(i * step))]);
+  }
+  return out;
+}
+
+function encodeTargetValues(rawVals: CellValue[]): number[] {
+  const numTries = rawVals.map((v) => coerceNumericRough(v));
+  const finiteCnt = numTries.filter((n) => Number.isFinite(n)).length;
+  const nonNullCnt = rawVals.filter((v) => v !== null && v !== undefined && String(v).trim() !== '').length;
+  if (nonNullCnt > 0 && finiteCnt / nonNullCnt >= 0.8) {
+    return numTries;
+  }
+  const uniq = Array.from(
+    new Set(
+      rawVals
+        .map((v) => (v === null || v === undefined ? '' : String(v).trim()))
+        .filter((s) => s !== '' && !COMMON_NULL_TOKENS.has(s.toLowerCase()))
+    )
+  ).sort();
+  const map = new Map<string, number>();
+  if (uniq.length === 2) {
+    const posWords = new Set(['yes', 'true', '1', 'pos', 'positive', 'malignant', 'churned', 'y']);
+    const [a, b] = uniq;
+    if (posWords.has(a.toLowerCase()) && !posWords.has(b.toLowerCase())) {
+      map.set(b, 0);
+      map.set(a, 1);
+    } else if (posWords.has(b.toLowerCase()) && !posWords.has(a.toLowerCase())) {
+      map.set(a, 0);
+      map.set(b, 1);
+    } else {
+      map.set(a, 0);
+      map.set(b, 1);
+    }
+  } else {
+    uniq.forEach((s, idx) => map.set(s, idx));
+  }
+  return rawVals.map((v) => {
+    const s = v === null || v === undefined ? '' : String(v).trim();
+    return map.get(s) ?? NaN;
+  });
+}
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -411,16 +463,18 @@ export class DatumSnapshotEngine {
     roles: RolesSummary;
     dirtyNumCols: string[];
     dirtyDateCols: string[];
+    compositePairCols: string[];
     leakageCandidates: LeakageAuditRow[];
     mnarRows: MnarAuditRow[];
   } {
     const tIdx = this.getTargetIndex(snap);
+    const allTrainIndices = snap.splitTags.map((t, i) => (t === 'train' ? i : -1)).filter((i) => i >= 0);
+    const profileIndices = sampleIndices(allTrainIndices, 2500);
     const trainObjs: Record<string, string>[] = [];
-    const yTrain: number[] = [];
+    const rawTargets: CellValue[] = [];
 
     const featCols = snap.columns.filter((_, ci) => ci !== tIdx);
-    for (let r = 0; r < snap.rows.length; r++) {
-      if (snap.splitTags[r] !== 'train') continue;
+    for (const r of profileIndices) {
       const obj: Record<string, string> = {};
       for (let c = 0; c < snap.columns.length; c++) {
         if (c === tIdx) continue;
@@ -428,9 +482,9 @@ export class DatumSnapshotEngine {
         obj[snap.columns[c]] = v === null || v === undefined ? '' : String(v);
       }
       trainObjs.push(obj);
-      const yv = tIdx >= 0 ? coerceNumericRough(snap.rows[r][tIdx]) : NaN;
-      yTrain.push(yv);
+      rawTargets.push(tIdx >= 0 ? snap.rows[r][tIdx] : null);
     }
+    const yTrain = tIdx >= 0 ? encodeTargetValues(rawTargets) : profileIndices.map(() => NaN);
 
     const profiles = profileTrainOnly(trainObjs, yTrain, featCols, this.taskType);
     const targetCols = tIdx >= 0 ? [snap.columns[tIdx]] : [];
@@ -442,6 +496,7 @@ export class DatumSnapshotEngine {
     const leakageCols: string[] = [];
     const dirtyNumCols: string[] = [];
     const dirtyDateCols: string[] = [];
+    const compositePairCols: string[] = [];
     const leakageCandidates: LeakageAuditRow[] = [];
     const mnarRows: MnarAuditRow[] = [];
 
@@ -477,6 +532,9 @@ export class DatumSnapshotEngine {
         });
       } else if (cp.inferredRole === 'datetime') {
         dirtyDateCols.push(col);
+        categoricalCols.push(col);
+      } else if (cp.inferredRole === 'composite_pair') {
+        compositePairCols.push(col);
         categoricalCols.push(col);
       } else if (cp.inferredRole === 'numeric_dirty') {
         dirtyNumCols.push(col);
@@ -530,6 +588,7 @@ export class DatumSnapshotEngine {
       },
       dirtyNumCols,
       dirtyDateCols,
+      compositePairCols,
       leakageCandidates,
       mnarRows,
     };
@@ -537,8 +596,9 @@ export class DatumSnapshotEngine {
 
   public inspectDataset(skewThreshold = 1.5): DatasetInspection {
     const snap = this.getCurrentSnap();
-    const { roles, dirtyNumCols, dirtyDateCols, leakageCandidates, mnarRows } = this.detectRolesInternal(snap);
+    const { roles, dirtyNumCols, dirtyDateCols, compositePairCols, leakageCandidates, mnarRows } = this.detectRolesInternal(snap);
     const trainIndices = snap.splitTags.map((t, i) => (t === 'train' ? i : -1)).filter((i) => i >= 0);
+    const corrIndices = sampleIndices(trainIndices, 2500);
     const testRows = snap.rows.length - trainIndices.length;
 
     let totalMissing = 0;
@@ -581,7 +641,7 @@ export class DatumSnapshotEngine {
     const seen = new Set<string>();
     let trainDuplicates = 0;
     for (const r of trainIndices) {
-      const k = JSON.stringify(snap.rows[r]);
+      const k = rowKey(snap.rows[r]);
       if (seen.has(k)) trainDuplicates++;
       else seen.add(k);
     }
@@ -612,8 +672,8 @@ export class DatumSnapshotEngine {
       for (let j = i + 1; j < roles.continuousCols.length; j++) {
         const ca = snap.columns.indexOf(roles.continuousCols[i]);
         const cb = snap.columns.indexOf(roles.continuousCols[j]);
-        const xs = trainIndices.map((r) => Number(snap.rows[r][ca] ?? NaN));
-        const ys = trainIndices.map((r) => Number(snap.rows[r][cb] ?? NaN));
+        const xs = corrIndices.map((r) => Number(snap.rows[r][ca] ?? NaN));
+        const ys = corrIndices.map((r) => Number(snap.rows[r][cb] ?? NaN));
         const r = pearsonCorr(xs, ys);
         if (r !== null && Math.abs(r) >= 0.85) {
           highCorrPairs.push({
@@ -641,6 +701,7 @@ export class DatumSnapshotEngine {
       roles,
       dirtyNumericCols: dirtyNumCols,
       dirtyDatetimeCols: dirtyDateCols,
+      compositePairCols,
       missingCols: missingCols.slice(0, 15),
       nearConstantCols: nearConstantCols.slice(0, 15),
       highlySkewedCols: skewed.slice(0, 15),
@@ -658,14 +719,14 @@ export class DatumSnapshotEngine {
     const steps: PlanStep[] = [];
     const scopeLabel = this.splitMode === 'full_table' ? '全表' : 'Train';
 
-    if (profile.dirtyNumericCols.length > 0 || profile.dirtyDatetimeCols.length > 0) {
+    if (profile.dirtyNumericCols.length > 0 || profile.dirtyDatetimeCols.length > 0 || profile.compositePairCols.length > 0) {
       steps.push({
         id: 'tier1_repair',
-        title: `Tier-1 格式标准化与自修复（${profile.dirtyNumericCols.length} 数值列 / ${profile.dirtyDatetimeCols.length} 日期列）`,
-        desc: `统一清理单位/科学计数法/欧式逗号小数、挖掘未见伪空值并展开混合日期（${this.splitMode === 'full_table' ? '无状态格式规范化' : '双侧无状态执行，零分布泄露'}）`,
+        title: `Tier-1 格式标准化与字段拆解（${profile.dirtyNumericCols.length} 数值列 / ${profile.dirtyDatetimeCols.length} 日期列${profile.compositePairCols.length ? ` / ${profile.compositePairCols.length} 复合列` : ''}）`,
+        desc: `统一清理单位/科学计数法/欧式逗号小数、拆解复合数值对（如 a/b）及混合日期（${this.splitMode === 'full_table' ? '无状态格式规范化' : '双侧无状态执行，零分布泄露'}）`,
         checked: true,
         stepKind: 'tier1_repair',
-        code: `# Tier-1 无状态格式修复\nfor c in ${JSON.stringify(profile.dirtyNumericCols)}:\n    df[c] = parse_numeric_with_units(df[c])\nfor dt_col in ${JSON.stringify(profile.dirtyDatetimeCols)}:\n    df = expand_datetime_components(df, dt_col)`,
+        code: `# Tier-1 无状态格式修复与复合列拆解\nfor c in ${JSON.stringify(profile.dirtyNumericCols)}:\n    df[c] = parse_numeric_with_units(df[c])\nfor dt_col in ${JSON.stringify(profile.dirtyDatetimeCols)}:\n    df = expand_datetime_components(df, dt_col)\nfor pair_col in ${JSON.stringify(profile.compositePairCols)}:\n    df[[f"{pair_col}__part1", f"{pair_col}__part2"]] = split_numeric_pair(df[pair_col])`,
       });
     }
 
@@ -852,9 +913,10 @@ export class DatumSnapshotEngine {
   }
 
   private runTier1RepairStep(snap: SnapshotRecord, step: PlanStep) {
-    const { dirtyNumCols, dirtyDateCols } = this.detectRolesInternal(snap);
+    const { dirtyNumCols, dirtyDateCols, compositePairCols } = this.detectRolesInternal(snap);
     const numSet = new Set(dirtyNumCols);
     const dtSet = new Set(dirtyDateCols);
+    const pairSet = new Set(compositePairCols);
     const trainIndices = snap.splitTags.map((t, i) => (t === 'train' ? i : -1)).filter((i) => i >= 0);
 
     // Self-repair diagnosis strictly on TRAIN rows for unseen null tokens, comma decimals & units/sci-notation
@@ -887,6 +949,9 @@ export class DatumSnapshotEngine {
       this.flexibleDates = true;
       patches.push('启用多格式日期（中文年月日/英文月/Unix Epoch）解析器');
     }
+    if (compositePairCols.length > 0) {
+      patches.push(`自动拆解 ${compositePairCols.length} 个复合数值对列 (${compositePairCols.join(', ')})`);
+    }
     this.tier1Patches = Array.from(new Set([...this.tier1Patches, ...patches]));
 
     const nullSet = new Set(COMMON_NULL_TOKENS);
@@ -901,6 +966,9 @@ export class DatumSnapshotEngine {
       if (dtSet.has(rawC)) {
         newCols.push(`${cleanC}__year`, `${cleanC}__month`, `${cleanC}__dayofweek`);
         newTypes.push('num', 'num', 'num');
+      } else if (pairSet.has(rawC)) {
+        newCols.push(`${cleanC}__part1`, `${cleanC}__part2`);
+        newTypes.push('num', 'num');
       } else {
         newCols.push(cleanC === this.targetCol || rawC === this.targetCol ? rawC : cleanC);
         newTypes.push(numSet.has(rawC) ? 'num' : snap.colTypes[ci]);
@@ -944,6 +1012,16 @@ export class DatumSnapshotEngine {
           } else {
             out.push(null, null, null);
           }
+        } else if (pairSet.has(rawC)) {
+          const s = String(val ?? '').trim();
+          const m = s && !nullSet.has(s.toLowerCase()) ? s.match(COMPOSITE_PAIR_RE) : null;
+          if (m) {
+            const p1 = Number(m[1]);
+            const p2 = Number(m[2]);
+            out.push(Number.isFinite(p1) ? round4(p1) : null, Number.isFinite(p2) ? round4(p2) : null);
+          } else {
+            out.push(null, null);
+          }
         } else if (val === null || val === undefined || nullSet.has(String(val).trim().toLowerCase())) {
           out.push(null);
         } else if (snap.colTypes[ci] === 'str') {
@@ -964,13 +1042,13 @@ export class DatumSnapshotEngine {
     });
 
     const pushed = this.pushSnapshot('Tier-1 格式标准化与自修复', step.code, newCols, newTypes, newRows, [...snap.splitTags], 'tier1_repair');
-    const repairedCols = [...dirtyNumCols, ...dirtyDateCols];
+    const repairedCols = [...dirtyNumCols, ...dirtyDateCols, ...compositePairCols];
     this.recordDecision(
       pushed.version,
       'tier1_repair',
-      '格式标准化与日期/单位修复',
+      '格式标准化与复合字段拆解',
       repairedCols,
-      `清洗 ${dirtyNumCols.length} 个混合单位/科学计数数值列，展开 ${dirtyDateCols.length} 个混排日期列为 year/month/dayofweek，并将 ${this.extraNullTokens.length} 类伪空值统一置为 null`,
+      `清洗 ${dirtyNumCols.length} 个数值单位列，拆解 ${dirtyDateCols.length} 个日期列及 ${compositePairCols.length} 个复合数值对列，并将 ${this.extraNullTokens.length} 类伪空值统一置为 null`,
       patches.length
         ? `仅在可观测样本探测到脏格式并自动生成无状态修复补丁：${patches.join('；')}`
         : '执行无状态格式统一与列名规范化，未引入任何分布参数估计，保证零数据泄露。',
@@ -1011,7 +1089,7 @@ export class DatumSnapshotEngine {
     for (let r = 0; r < snap.rows.length; r++) {
       const projected = keepIdx.map((ci) => snap.rows[r][ci]);
       if (snap.splitTags[r] === 'train') {
-        const key = JSON.stringify(projected);
+        const key = rowKey(projected);
         if (seenTrain.has(key)) {
           removedTrainDups++;
           continue;
@@ -1637,9 +1715,10 @@ export class DatumSnapshotEngine {
     const t1 = this.getTargetIndex(sc);
     const getRate = (snap: SnapshotRecord, ti: number) => {
       if (ti < 0) return 0;
-      const vals = snap.rows
-        .map((r, ri) => (snap.splitTags[ri] === 'train' ? coerceNumericRough(r[ti]) : NaN))
-        .filter((n) => Number.isFinite(n));
+      const rawVals = snap.rows
+        .filter((_, ri) => snap.splitTags[ri] === 'train')
+        .map((r) => r[ti]);
+      const vals = encodeTargetValues(rawVals).filter((n) => Number.isFinite(n));
       if (!vals.length) return 0;
       return this.taskType === 'classification'
         ? vals.filter((v) => v === 1).length / vals.length
@@ -1929,7 +2008,7 @@ export class DatumSnapshotEngine {
       const seen = new Set<string>();
       let dups = 0;
       for (const r of indices) {
-        const k = JSON.stringify(snap.rows[r]);
+        const k = rowKey(snap.rows[r]);
         if (seen.has(k)) dups++;
         else seen.add(k);
       }
@@ -2033,7 +2112,7 @@ export class DatumSnapshotEngine {
       const seen = new Set<string>();
       let dups = 0;
       for (const r of indices) {
-        const k = JSON.stringify(snap.rows[r]);
+        const k = rowKey(snap.rows[r]);
         if (seen.has(k)) dups++;
         else seen.add(k);
       }

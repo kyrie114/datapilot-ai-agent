@@ -18,6 +18,7 @@ const DATE_NAME_RE = /(date|time|timestamp|_at$|built_date|triage_date)/i;
 const LEAK_NAME_RE = /(after_|post_|discharge_bill|refund_reason|closing_tax|collection_agency|dialysis|leak)/i;
 const COMMON_DATE_RE =
   /^(\d{4}[-/]\d{1,2}[-/]\d{1,2}(\s+\d{1,2}:\d{2}(:\d{2})?)?|\d{1,2}[-/]\d{1,2}[-/]\d{4}|\d{4}年\d{1,2}月\d{1,2}日|\d{1,2}-[A-Za-z]{3}-\d{4})$/;
+const COMPOSITE_PAIR_RE = /^\s*[+-]?\d+(?:\.\d+)?\s*\/\s*[+-]?\d+(?:\.\d+)?\s*$/;
 const UNIX_EPOCH_RE = /^(1[4-9]\d{8}|20\d{8})(\.\d+)?$/;
 const HAS_DIGIT_RE = /\d/;
 const NUMERIC_SHAPE_RE =
@@ -175,8 +176,19 @@ export function profileTrainOnly(
     const epochMatches = nonNull.filter((v) => UNIX_EPOCH_RE.test(v)).length / Math.max(1, nonNull.length);
     const idPrefixMatches = nonNull.filter((v) => /^[A-Za-z]{1,6}[-_]\d{3,}$/.test(v)).length / Math.max(1, nonNull.length);
     const cleanNumericHits = nonNull.filter((v) => Number.isFinite(Number(v))).length / Math.max(1, nonNull.length);
+    const compositePairHits = nonNull.filter((v) => COMPOSITE_PAIR_RE.test(v)).length / Math.max(1, nonNull.length);
     const dirtyNumericHits =
       nonNull.filter((v) => HAS_DIGIT_RE.test(v) && NUMERIC_SHAPE_RE.test(v)).length / Math.max(1, nonNull.length);
+
+    let isSequentialId = false;
+    if (uniqueRatio >= 0.99 && nonNull.length >= 25 && nonNull.every((v) => /^-?\d+$/.test(v))) {
+      const nums = nonNull.map((v) => Number(v));
+      let stepOneHits = 0;
+      for (let k = 1; k < nums.length; k++) {
+        if (nums[k] === nums[k - 1] + 1) stepOneHits++;
+      }
+      if (stepOneHits / (nums.length - 1) >= 0.85) isSequentialId = true;
+    }
 
     if (nunique <= 1) {
       role = 'constant';
@@ -184,8 +196,10 @@ export function profileTrainOnly(
       role = 'suspected_leakage';
     } else if (dateMatches >= 0.65 || (DATE_NAME_RE.test(cleanCol) && (dateMatches >= 0.45 || epochMatches >= 0.45))) {
       role = 'datetime';
-    } else if ((ID_NAME_RE.test(cleanCol) && uniqueRatio >= 0.85) || (uniqueRatio >= 0.96 && idPrefixMatches >= 0.8)) {
+    } else if ((ID_NAME_RE.test(cleanCol) && uniqueRatio >= 0.85) || (uniqueRatio >= 0.96 && idPrefixMatches >= 0.8) || isSequentialId) {
       role = 'id';
+    } else if (compositePairHits >= 0.7) {
+      role = 'composite_pair';
     } else if (cleanNumericHits >= 0.96) {
       role = 'numeric_clean';
     } else if (dirtyNumericHits >= 0.45) {
