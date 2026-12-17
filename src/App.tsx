@@ -458,64 +458,99 @@ export function App() {
     void sendMessage(prompt, staged);
   };
 
-  const handleExecutePlan = (turnId: string, selectedSteps: PlanStep[]) => {
+  const handleExecutePlan = async (turnId: string, selectedSteps: PlanStep[]) => {
     if (isRunning || selectedSteps.length === 0) return;
 
+    setIsRunning(true);
     setTurns((prev) =>
       prev.map((t) => (t.id === turnId ? { ...t, planExecuted: true } : t)),
     );
 
+    const execTurnId = nextId('a');
+    const initialTurn: ChatTurn = {
+      id: execTurnId,
+      role: 'agent',
+      traceOpen: true,
+      traceSummary: `正在按序执行 ${selectedSteps.length} 个预处理步骤…`,
+      traces: [],
+      text: '',
+      artifacts: [],
+    };
+    setTurns((prev) => [...prev, initialTurn]);
+
     const traces: ChatTurn['traces'] = [];
     const results: string[] = [];
     let lastVer = meta?.snapshots[meta.currentIdx]?.ver || 'v0';
+    const pause = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
-    for (const step of selectedSteps) {
-      traces.push({ label: `执行 · ${step.title}`, content: step.code, kind: 'code' });
-      const res = engineRef.current.executePlanStep(step, config.guardrails, config.strategy);
-      if (res.ok && res.version) {
-        lastVer = res.version;
-        const msg = `${step.title} → ${res.version}（改动 ${res.changedCells ?? 0} 个单元格${res.detail ? `；${res.detail}` : ''}）`;
-        traces.push({ label: `完成 · ${res.version}`, content: msg, kind: 'ok' });
-        results.push(`- **${res.version} · ${step.title}**：${res.detail || `更新 ${res.changedCells ?? 0} 个单元格`}`);
-      } else {
-        traces.push({
-          label: `拦截 · ${step.title}`,
-          content: res.errorMsg || '护栏拦截',
-          kind: 'err',
-        });
-        results.push(`- **拦截 · ${step.title}**：${res.errorMsg || '未执行'}`);
+    try {
+      for (const step of selectedSteps) {
+        traces.push({ label: `执行 · ${step.title}`, content: step.code, kind: 'code' });
+        setTurns((prev) =>
+          prev.map((t) =>
+            t.id === execTurnId
+              ? { ...t, traceSummary: `正在执行：${step.title}…`, traces: [...traces] }
+              : t,
+          ),
+        );
+        await pause(140);
+
+        const res = engineRef.current.executePlanStep(step, config.guardrails, config.strategy);
+        if (res.ok && res.version) {
+          lastVer = res.version;
+          const msg = `${step.title} → ${res.version}（改动 ${res.changedCells ?? 0} 个单元格${res.detail ? `；${res.detail}` : ''}）`;
+          traces.push({ label: `完成 · ${res.version}`, content: msg, kind: 'ok' });
+          results.push(`- **${res.version} · ${step.title}**：${res.detail || `更新 ${res.changedCells ?? 0} 个单元格`}`);
+        } else {
+          traces.push({
+            label: `拦截 · ${step.title}`,
+            content: res.errorMsg || '护栏拦截',
+            kind: 'err',
+          });
+          results.push(`- **拦截 · ${step.title}**：${res.errorMsg || '未执行'}`);
+        }
+
+        syncMetaFromEngine();
+        setTurns((prev) =>
+          prev.map((t) => (t.id === execTurnId ? { ...t, traces: [...traces] } : t)),
+        );
+        await pause(110);
       }
+
+      const curMeta = engineRef.current.getMetaBundle();
+      const hotCol = curMeta?.hotCols[0]?.col || curMeta?.numericCols[0] || '';
+      if (hotCol) setVizCol(hotCol);
+
+      setTurns((prev) =>
+        prev.map((t) =>
+          t.id === execTurnId
+            ? {
+                ...t,
+                traceOpen: false,
+                traceSummary: `已执行 ${selectedSteps.length} 个计划步骤 · 当前版本 ${lastVer}`,
+                traces: [...traces],
+                text: [
+                  `已完成所选预处理步骤，当前激活快照版本为 **${lastVer}**（${curMeta?.splitMode === 'full_table' ? '整表直接清洗模式' : '全程严格遵守 `fit(Train) -> transform(Test)` 防泄露边界'}）：`,
+                  '',
+                  ...results,
+                  '',
+                  '可点击下方工作区胶囊查看 `v0 → ' + lastVer + '` 分布形态对比、**report.txt 决策解释报告**、独立 Python 导出脚本与双轨数据下载（`cleaned.csv + report.txt`）。',
+                ].join('\n'),
+                artifacts: [
+                  { title: '分布对照', subtitle: '查看偏度与箱线变化', tab: 'viz', focusCol: hotCol },
+                  { title: '决策报告 (report.txt)', subtitle: '逐列解释每一步为什么这样处理', tab: 'report' },
+                  { title: '防泄露审计', subtitle: 'KS/PSI 与对抗检验', tab: 'audit' },
+                  { title: '独立流水线', subtitle: '导出 scikit-learn 脚本', tab: 'code' },
+                  { title: '双轨导出与 Diff', subtitle: 'cleaned.csv + report.txt', tab: 'diff' },
+                ],
+              }
+            : t,
+        ),
+      );
+      showToast(`已生成版本 ${lastVer}`);
+    } finally {
+      setIsRunning(false);
     }
-
-    syncMetaFromEngine();
-    const curMeta = engineRef.current.getMetaBundle();
-    const hotCol = curMeta?.hotCols[0]?.col || curMeta?.numericCols[0] || '';
-    if (hotCol) setVizCol(hotCol);
-
-    const execTurn: ChatTurn = {
-      id: nextId('a'),
-      role: 'agent',
-      traceOpen: false,
-      traceSummary: `已执行 ${selectedSteps.length} 个计划步骤 · 当前版本 ${lastVer}`,
-      traces,
-      text: [
-        `已完成所选预处理步骤，当前激活快照版本为 **${lastVer}**（${curMeta?.splitMode === 'full_table' ? '整表直接清洗模式' : '全程严格遵守 `fit(Train) -> transform(Test)` 防泄露边界'}）：`,
-        '',
-        ...results,
-        '',
-        '可点击下方工作区胶囊查看 `v0 → ' + lastVer + '` 分布形态对比、**report.txt 决策解释报告**、独立 Python 导出脚本与双轨数据下载（`cleaned.csv + report.txt`）。',
-      ].join('\n'),
-      artifacts: [
-        { title: '分布对照', subtitle: '查看偏度与箱线变化', tab: 'viz', focusCol: hotCol },
-        { title: '决策报告 (report.txt)', subtitle: '逐列解释每一步为什么这样处理', tab: 'report' },
-        { title: '防泄露审计', subtitle: 'KS/PSI 与对抗检验', tab: 'audit' },
-        { title: '独立流水线', subtitle: '导出 scikit-learn 脚本', tab: 'code' },
-        { title: '双轨导出与 Diff', subtitle: 'cleaned.csv + report.txt', tab: 'diff' },
-      ],
-    };
-
-    setTurns((prev) => [...prev, execTurn]);
-    showToast(`已生成版本 ${lastVer}`);
   };
 
   const handleSelectSnapshot = (ver: string) => {

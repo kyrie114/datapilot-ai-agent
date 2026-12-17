@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { testApiConnection } from '../../datum/llmClient';
 import type { AgentConfig } from '../../datum/types';
 
@@ -15,8 +15,27 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
   const [draft, setDraft] = useState<AgentConfig>(() => JSON.parse(JSON.stringify(config)));
   const [testMsg, setTestMsg] = useState('');
   const [corsHint, setCorsHint] = useState(false);
+  const [mounted, setMounted] = useState(open);
+  const [closing, setClosing] = useState(false);
 
-  if (!open) return null;
+  useEffect(() => {
+    if (open) {
+      setDraft(JSON.parse(JSON.stringify(config)));
+      setMounted(true);
+      setClosing(false);
+      return;
+    }
+    if (mounted) {
+      setClosing(true);
+      const timer = window.setTimeout(() => {
+        setMounted(false);
+        setClosing(false);
+      }, 180);
+      return () => window.clearTimeout(timer);
+    }
+  }, [open, mounted, config]);
+
+  if (!mounted) return null;
 
   const handleTest = async () => {
     setTestMsg('测试中…');
@@ -40,12 +59,12 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
 
   return (
     <div
-      className="modal-backdrop"
+      className={`modal-backdrop ${closing ? 'closing' : ''}`}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div className={`modal-card ${closing ? 'closing' : ''}`} role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
         <div className="modal-header">
           <h2 className="modal-title" id="settingsTitle">
             设置
@@ -77,7 +96,7 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
 
         <div className="modal-scroll-body">
           {tab === 'model' && (
-            <div className="modal-panel">
+            <div key="model" className="modal-panel">
               <div className="mode-switch-row">
                 <button
                   type="button"
@@ -193,7 +212,7 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
           )}
 
           {tab === 'policy' && (
-            <div className="modal-panel">
+            <div key="policy" className="modal-panel">
               <div className="field-group">
                 <label>工作模式（切分 vs 整表）</label>
                 <div className="mode-switch-row">

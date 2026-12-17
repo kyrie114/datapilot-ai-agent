@@ -95,7 +95,9 @@ function HistBoxplotSvg({ hist, color }: { hist: HistStats; color: string }) {
           const y = barAreaH - bh + 4;
           return (
             <rect
-              key={i}
+              key={`${i}-${c}`}
+              className="hist-bar"
+              style={{ animationDelay: `${Math.min(i, 16) * 20}ms` }}
               x={x}
               y={y}
               width={Math.max(2, barW - 4)}
@@ -298,7 +300,7 @@ export function ArtifactPane({
       <div className="artifact-body">
         {/* Panel 1: Distribution Viz */}
         {activeTab === 'viz' && (
-          <div className="artifact-panel">
+          <div key={`viz-${curVer}-${effectiveVizCol}`} className="artifact-panel">
             {!meta || !numCols.length ? (
               <div className="sidebar-empty">暂无可用数值列分布</div>
             ) : (
@@ -417,7 +419,7 @@ export function ArtifactPane({
 
         {/* Panel 2: Leakage, MNAR & PSI Audit */}
         {activeTab === 'audit' && (
-          <div className="artifact-panel">
+          <div key={`audit-${curVer}`} className="artifact-panel">
             {!auditData ? (
               <div className="sidebar-empty">暂无审计数据</div>
             ) : (
@@ -538,7 +540,7 @@ export function ArtifactPane({
 
         {/* Panel 3: Reproducible Python Script */}
         {activeTab === 'code' && (
-          <div className="artifact-panel">
+          <div key={`code-${curVer}`} className="artifact-panel">
             <div className="artifact-toolbar">
               <span className="mono" style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
                 preprocess_pipeline.py · {curVer}
@@ -562,7 +564,7 @@ export function ArtifactPane({
 
         {/* Panel 4: Dual-Track Transparent Decision Report (report.txt + Markdown) */}
         {activeTab === 'report' && (
-          <div className="artifact-panel">
+          <div key={`report-${curVer}`} className="artifact-panel">
             <div className="artifact-toolbar" style={{ flexWrap: 'wrap', gap: 6 }}>
               <div className="role-filter-pills">
                 <button
@@ -614,16 +616,16 @@ export function ArtifactPane({
               </div>
             </div>
             {reportView === 'txt' ? (
-              <pre className="code-viewer" style={{ whiteSpace: 'pre-wrap' }}>{plainReportText}</pre>
+              <pre key="txt" className="code-viewer" style={{ whiteSpace: 'pre-wrap' }}>{plainReportText}</pre>
             ) : (
-              <div className="report-box" dangerouslySetInnerHTML={{ __html: reportHtml }} />
+              <div key="md" className="report-box" dangerouslySetInnerHTML={{ __html: reportHtml }} />
             )}
           </div>
         )}
 
         {/* Panel 5: Cell-Level Diff Table */}
         {activeTab === 'diff' && diffData && (
-          <div className="artifact-panel">
+          <div key={`diff-${curVer}`} className="artifact-panel">
             <div className="diff-controls">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <input
