@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { ArtifactPane } from './components/datum/ArtifactPane';
-import { ChatThread } from './components/datum/ChatThread';
 import { ComposerCard } from './components/datum/ComposerCard';
 import { SettingsModal } from './components/datum/SettingsModal';
 import { Sidebar } from './components/datum/Sidebar';
+import { VisualStudio, type StudioTab } from './components/datum/VisualStudio';
 import workbenchDatasetsRaw from './data/workbench_datasets.json';
 import {
   DEFAULT_SYSTEM_PROMPT,
@@ -15,8 +14,6 @@ import {
 import { DatumSnapshotEngine } from './datum/snapshotEngine';
 import type {
   AgentConfig,
-  ArtifactTab,
-  ChatTurn,
   MetaBundle,
   PlanStep,
   StagedFile,
@@ -160,14 +157,9 @@ function guessTargetAndTask(
   return { targetCol, taskType };
 }
 
-function nextId(prefix: string): string {
-  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-}
-
 export function App() {
   const engineRef = useRef<DatumSnapshotEngine>(new DatumSnapshotEngine());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -177,18 +169,22 @@ export function App() {
   );
   const [stagedFile, setStagedFile] = useState<StagedFile | null>(null);
   const [welcomeInput, setWelcomeInput] = useState('');
-  const [chatInput, setChatInput] = useState('');
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [commandInput, setCommandInput] = useState('');
+  const [lastCommandNote, setLastCommandNote] = useState('');
   const [isRunning, setIsRunning] = useState(false);
   const [meta, setMeta] = useState<MetaBundle | null>(null);
-  const [artifactOpen, setArtifactOpen] = useState(false);
-  const [artifactTab, setArtifactTab] = useState<ArtifactTab>('viz');
-  const [vizCol, setVizCol] = useState('');
+  const [studioTab, setStudioTab] = useState<StudioTab>('viz');
+  const [selectedNumCol, setSelectedNumCol] = useState('');
+  const [selectedCatCol, setSelectedCatCol] = useState('');
+  const [planSteps, setPlanSteps] = useState<PlanStep[]>([]);
+  const [checkedStepIds, setCheckedStepIds] = useState<Set<string>>(() => new Set());
+  const [executedStepMap, setExecutedStepMap] = useState<
+    Record<string, { ver: string; changedCells: number; error?: string }>
+  >({});
+  const [activeStepId, setActiveStepId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
   const [toastShow, setToastShow] = useState(false);
-
-  const inChat = turns.length > 0;
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -196,13 +192,6 @@ export function App() {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToastShow(false), 2400);
   };
-
-  useEffect(() => {
-    const el = chatScrollRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [turns]);
 
   useEffect(() => {
     const onResize = () => {
@@ -215,9 +204,63 @@ export function App() {
   const syncMetaFromEngine = () => {
     const nextMeta = engineRef.current.getMetaBundle();
     setMeta(nextMeta);
-    if (nextMeta && (!vizCol || !nextMeta.numericCols.includes(vizCol))) {
-      setVizCol(nextMeta.hotCols[0]?.col || nextMeta.numericCols[0] || '');
+    const dash = engineRef.current.getVisualDashboard(
+      selectedNumCol,
+      selectedCatCol,
+      config.guardrails.skewThreshold,
+    );
+    if (dash) {
+      if (!selectedNumCol || !dash.numericCols.includes(selectedNumCol)) {
+        setSelectedNumCol(dash.selectedNumCol);
+      }
+      if (!selectedCatCol || !dash.categoricalCols.includes(selectedCatCol)) {
+        setSelectedCatCol(dash.selectedCatCol);
+      }
     }
+  };
+
+  const openDatasetInStudio = (pendingFile: StagedFile, rawPrompt?: string) => {
+    const text = (rawPrompt || '').trim();
+    const inferred =
+      text && !pendingFile.targetCol
+        ? guessTargetAndTask(pendingFile.columns, pendingFile.rawCsv, text)
+        : { targetCol: pendingFile.targetCol, taskType: pendingFile.taskType };
+    const finalTargetCol = inferred.targetCol || pendingFile.targetCol;
+    const finalTaskType = inferred.targetCol ? inferred.taskType : pendingFile.taskType;
+    const effectiveMode = !finalTargetCol.trim() ? 'full_table' : (config.splitMode ?? 'ml_split');
+
+    const loadRes = engineRef.current.loadFromRawCsv(
+      pendingFile.name,
+      pendingFile.rawCsv,
+      finalTargetCol,
+      finalTaskType,
+      effectiveMode,
+    );
+    if (!loadRes.ok) {
+      showToast(loadRes.error || '数据装载失败');
+      return false;
+    }
+
+    const profile = engineRef.current.inspectDataset(config.guardrails.skewThreshold);
+    const suggested = engineRef.current.buildSuggestedPlan(profile, config.strategy, config.guardrails);
+    setPlanSteps(suggested);
+    setCheckedStepIds(new Set(suggested.filter((s) => s.checked !== false).map((s) => s.id)));
+    setExecutedStepMap({});
+    setActiveStepId(null);
+    setLastCommandNote('');
+    setStudioTab('viz');
+    setStagedFile(null);
+    setWelcomeInput('');
+
+    const dash = engineRef.current.getVisualDashboard('', '', config.guardrails.skewThreshold);
+    setSelectedNumCol(dash?.selectedNumCol || '');
+    setSelectedCatCol(dash?.selectedCatCol || '');
+    setMeta(engineRef.current.getMetaBundle());
+
+    if (loadRes.ingestionRepaired) {
+      showToast('已自动修复分隔符/脏表头格式并装载数据');
+    }
+    return true;
   };
 
   const handleSaveConfig = (next: AgentConfig) => {
@@ -225,9 +268,22 @@ export function App() {
     try {
       localStorage.setItem(CFG_STORAGE_KEY, JSON.stringify(next));
     } catch {
-      // ignore quota errors in restricted storage
+      // ignore quota errors
     }
     setSettingsOpen(false);
+    if (engineRef.current.hasDataset()) {
+      const profile = engineRef.current.inspectDataset(next.guardrails.skewThreshold);
+      const updated = engineRef.current.buildSuggestedPlan(profile, next.strategy, next.guardrails);
+      setPlanSteps((prev) => {
+        // Keep executed step state cleanly while updating unchecked upcoming plans
+        if (Object.keys(executedStepMap).length === 0) {
+          setCheckedStepIds(new Set(updated.filter((s) => s.checked !== false).map((s) => s.id)));
+          return updated;
+        }
+        return prev;
+      });
+      syncMetaFromEngine();
+    }
     showToast('设置已保存');
   };
 
@@ -262,7 +318,7 @@ export function App() {
           rowCountApprox: parsed.rows.length,
           colCountApprox: parsed.headers.length,
         });
-        showToast(`已暂存 ${file.name} (${parsed.rows.length}×${parsed.headers.length})`);
+        showToast(`已载入 ${file.name} (${parsed.rows.length}×${parsed.headers.length})`);
       } else {
         const res = await parseUploadedFileToRawCsv(file);
         const parsed = parseRawCsv(res.rawCsv, ',', 0);
@@ -277,7 +333,7 @@ export function App() {
           rowCountApprox: parsed.rows.length,
           colCountApprox: res.columns.length,
         });
-        showToast(`已暂存 ${file.name} (${res.encodingNote})`);
+        showToast(`已载入 ${file.name} (${res.encodingNote})`);
       }
     } catch (err) {
       showToast(`读取失败：${err instanceof Error ? err.message : String(err)}`);
@@ -301,189 +357,17 @@ export function App() {
     });
   };
 
-  const sendMessage = async (rawPrompt: string, explicitStaged?: StagedFile) => {
+  const handleWelcomeSend = async () => {
     if (isRunning) return;
-    const pendingFile = explicitStaged ?? stagedFile;
-    const text = rawPrompt.trim();
-    if (!text && !pendingFile) return;
-
-    const userText =
-      text ||
-      `请自动分析「${pendingFile?.name}」的数据结构并生成预处理方案。`;
-
-    if (pendingFile) {
-      const inferred =
-        text && !pendingFile.targetCol
-          ? guessTargetAndTask(pendingFile.columns, pendingFile.rawCsv, text)
-          : { targetCol: pendingFile.targetCol, taskType: pendingFile.taskType };
-      const finalTargetCol = inferred.targetCol || pendingFile.targetCol;
-      const finalTaskType = inferred.targetCol ? inferred.taskType : pendingFile.taskType;
-      const effectiveMode = !finalTargetCol.trim() ? 'full_table' : (config.splitMode ?? 'ml_split');
-      const loadRes = engineRef.current.loadFromRawCsv(
-        pendingFile.name,
-        pendingFile.rawCsv,
-        finalTargetCol,
-        finalTaskType,
-        effectiveMode,
-      );
-      if (!loadRes.ok) {
-        showToast(loadRes.error || '数据装载失败');
-        return;
+    if (stagedFile) {
+      const ok = openDatasetInStudio(stagedFile, welcomeInput);
+      if (ok && welcomeInput.trim()) {
+        await runCustomCommand(welcomeInput.trim());
       }
-      setStagedFile(null);
-      syncMetaFromEngine();
-      if (loadRes.ingestionRepaired) {
-        showToast(
-          effectiveMode === 'full_table'
-            ? '已自动修复分号/脏表头格式并装载整表数据'
-            : '已自动完成分号/脏表头格式修复并按 75/25 锁定 Train/Test 分片'
-        );
-      }
+      return;
     }
-
-    const userTurn: ChatTurn = {
-      id: nextId('u'),
-      role: 'user',
-      text: userText,
-      fileLabel: pendingFile
-        ? `${pendingFile.name} · ${pendingFile.rowCountApprox}×${pendingFile.colCountApprox}`
-        : undefined,
-      traces: [],
-      artifacts: [],
-    };
-
-    const agentTurnId = nextId('a');
-    const agentTurn: ChatTurn = {
-      id: agentTurnId,
-      role: 'agent',
-      text: '',
-      isThinking: true,
-      isStreaming: false,
-      traceOpen: true,
-      traceSummary: '正在执行防泄露画像分析…',
-      traces: [],
-      artifacts: [],
-    };
-
-    const historyBefore = [...turns, userTurn]
-      .filter((t) => t.role === 'user' || (t.role === 'agent' && t.text.trim()))
-      .map((t) => ({
-        role: (t.role === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
-        content: t.text,
-      }));
-
-    setTurns((prev) => [...prev, userTurn, agentTurn]);
-    setWelcomeInput('');
-    setChatInput('');
-    setIsRunning(true);
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    const patchAgentTurn = (updater: (t: ChatTurn) => ChatTurn) => {
-      setTurns((prev) => prev.map((t) => (t.id === agentTurnId ? updater(t) : t)));
-    };
-
-    const callbacks = {
-      onTrace: (entry: ChatTurn['traces'][number]) => {
-        patchAgentTurn((t) => ({
-          ...t,
-          isThinking: false,
-          traces: [...t.traces, entry],
-        }));
-      },
-      onReasoningChunk: (chunk: string) => {
-        patchAgentTurn((t) => {
-          const traces = [...t.traces];
-          const last = traces[traces.length - 1];
-          if (last && last.label === '深度思考') {
-            traces[traces.length - 1] = { ...last, content: last.content + chunk };
-          } else {
-            traces.push({ label: '深度思考', content: chunk, kind: 'info' });
-          }
-          return { ...t, isThinking: false, traces };
-        });
-      },
-      onProse: (md: string, streaming: boolean) => {
-        patchAgentTurn((t) => ({
-          ...t,
-          isThinking: false,
-          isStreaming: streaming,
-          text: md,
-        }));
-      },
-      onFinishTrace: (summary: string) => {
-        patchAgentTurn((t) => ({
-          ...t,
-          isThinking: false,
-          isStreaming: false,
-          traceSummary: summary,
-          traceOpen: false,
-        }));
-      },
-      onProposePlan: (title: string, steps: PlanStep[]) => {
-        patchAgentTurn((t) => ({
-          ...t,
-          isThinking: false,
-          planTitle: title,
-          planSteps: steps,
-          planExecuted: false,
-        }));
-      },
-      onAddArtifact: (art: ChatTurn['artifacts'][number]) => {
-        patchAgentTurn((t) => ({
-          ...t,
-          artifacts: t.artifacts.some((a) => a.tab === art.tab) ? t.artifacts : [...t.artifacts, art],
-        }));
-      },
-      onSyncMeta: () => {
-        syncMetaFromEngine();
-      },
-    };
-
-    try {
-      if (hasLlmConfigured(config)) {
-        await runLlmAgentLoop(
-          engineRef.current,
-          config,
-          historyBefore,
-          userText,
-          controller.signal,
-          callbacks,
-        );
-      } else {
-        await runLocalDiagnosticTurn(
-          engineRef.current,
-          config,
-          userText,
-          controller.signal,
-          callbacks,
-        );
-      }
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        const msg = err instanceof Error ? err.message : String(err);
-        patchAgentTurn((t) => ({
-          ...t,
-          isThinking: false,
-          isStreaming: false,
-          traceSummary: '执行中断',
-          traces: [...t.traces, { label: '错误', content: msg, kind: 'err' }],
-          text: t.text || `执行过程中发生异常：${msg}`,
-        }));
-      } else {
-        patchAgentTurn((t) => ({
-          ...t,
-          isThinking: false,
-          isStreaming: false,
-          traceSummary: '已由用户停止',
-          text: t.text || '已停止本次生成。',
-        }));
-      }
-    } finally {
-      setIsRunning(false);
-      abortRef.current = null;
-      syncMetaFromEngine();
+    if (welcomeInput.trim()) {
+      showToast('请先上传 CSV / Excel 或点选下方示例数据集');
     }
   };
 
@@ -501,105 +385,72 @@ export function App() {
       rowCountApprox: parsed.rows.length,
       colCountApprox: parsed.headers.length,
     };
-    const prompt =
-      ds.group === 'holdout'
-        ? `加载未知格式脏表「${ds.name}」，请自动探测分隔符、表头与混合格式，完成体检并拟定预处理方案。`
-        : `加载测试数据集「${ds.name}」，扫描字段角色、缺失模式与泄露风险并生成动态预处理方案。`;
-    void sendMessage(prompt, staged);
+    openDatasetInStudio(staged);
   };
 
-  const handleExecutePlan = async (turnId: string, selectedSteps: PlanStep[]) => {
-    if (isRunning || selectedSteps.length === 0) return;
+  const executeSingleStep = (step: PlanStep) => {
+    const res = engineRef.current.executePlanStep(step, config.guardrails, config.strategy);
+    setExecutedStepMap((prev) => ({
+      ...prev,
+      [step.id]: {
+        ver: res.version || 'v?',
+        changedCells: res.changedCells ?? 0,
+        error: res.ok ? undefined : res.errorMsg,
+      },
+    }));
+    syncMetaFromEngine();
+    return res;
+  };
 
+  const handleRunAllSteps = async () => {
+    if (isRunning) return;
+    const toRun = planSteps.filter((s) => checkedStepIds.has(s.id) && !executedStepMap[s.id]);
+    if (toRun.length === 0) return;
     setIsRunning(true);
-    setTurns((prev) =>
-      prev.map((t) => (t.id === turnId ? { ...t, planExecuted: true } : t)),
-    );
-
-    const execTurnId = nextId('a');
-    const initialTurn: ChatTurn = {
-      id: execTurnId,
-      role: 'agent',
-      traceOpen: true,
-      traceSummary: `正在按序执行 ${selectedSteps.length} 个预处理步骤…`,
-      traces: [],
-      text: '',
-      artifacts: [],
-    };
-    setTurns((prev) => [...prev, initialTurn]);
-
-    const traces: ChatTurn['traces'] = [];
-    const results: string[] = [];
-    let lastVer = meta?.snapshots[meta.currentIdx]?.ver || 'v0';
+    const controller = new AbortController();
+    abortRef.current = controller;
     const pause = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
     try {
-      for (const step of selectedSteps) {
-        traces.push({ label: `执行 · ${step.title}`, content: step.code, kind: 'code' });
-        setTurns((prev) =>
-          prev.map((t) =>
-            t.id === execTurnId
-              ? { ...t, traceSummary: `正在执行：${step.title}…`, traces: [...traces] }
-              : t,
-          ),
-        );
-        await pause(140);
-
-        const res = engineRef.current.executePlanStep(step, config.guardrails, config.strategy);
-        if (res.ok && res.version) {
-          lastVer = res.version;
-          const msg = `${step.title} → ${res.version}（改动 ${res.changedCells ?? 0} 个单元格${res.detail ? `；${res.detail}` : ''}）`;
-          traces.push({ label: `完成 · ${res.version}`, content: msg, kind: 'ok' });
-          results.push(`- **${res.version} · ${step.title}**：${res.detail || `更新 ${res.changedCells ?? 0} 个单元格`}`);
-        } else {
-          traces.push({
-            label: `拦截 · ${step.title}`,
-            content: res.errorMsg || '护栏拦截',
-            kind: 'err',
-          });
-          results.push(`- **拦截 · ${step.title}**：${res.errorMsg || '未执行'}`);
-        }
-
-        syncMetaFromEngine();
-        setTurns((prev) =>
-          prev.map((t) => (t.id === execTurnId ? { ...t, traces: [...traces] } : t)),
-        );
-        await pause(110);
+      let lastVer = 'v0';
+      for (const step of toRun) {
+        if (controller.signal.aborted) break;
+        setActiveStepId(step.id);
+        await pause(180);
+        const res = executeSingleStep(step);
+        if (res.version) lastVer = res.version;
+        await pause(280);
       }
-
-      const curMeta = engineRef.current.getMetaBundle();
-      const hotCol = curMeta?.hotCols[0]?.col || curMeta?.numericCols[0] || '';
-      if (hotCol) setVizCol(hotCol);
-
-      setTurns((prev) =>
-        prev.map((t) =>
-          t.id === execTurnId
-            ? {
-                ...t,
-                traceOpen: false,
-                traceSummary: `已执行 ${selectedSteps.length} 个计划步骤 · 当前版本 ${lastVer}`,
-                traces: [...traces],
-                text: [
-                  `已完成所选预处理步骤，当前激活快照版本为 **${lastVer}**（${curMeta?.splitMode === 'full_table' ? '整表直接清洗模式' : '全程严格遵守 `fit(Train) -> transform(Test)` 防泄露边界'}）：`,
-                  '',
-                  ...results,
-                  '',
-                  '可点击下方工作区胶囊查看 `v0 → ' + lastVer + '` 分布形态对比、**report.txt 决策解释报告**、独立 Python 导出脚本与双轨数据下载（`cleaned.csv + report.txt`）。',
-                ].join('\n'),
-                artifacts: [
-                  { title: '分布对照', subtitle: '查看偏度与箱线变化', tab: 'viz', focusCol: hotCol },
-                  { title: '决策报告 (report.txt)', subtitle: '逐列解释每一步为什么这样处理', tab: 'report' },
-                  { title: '防泄露审计', subtitle: 'KS/PSI 与对抗检验', tab: 'audit' },
-                  { title: '独立流水线', subtitle: '导出 scikit-learn 脚本', tab: 'code' },
-                  { title: '双轨导出与 Diff', subtitle: 'cleaned.csv + report.txt', tab: 'diff' },
-                ],
-              }
-            : t,
-        ),
-      );
-      showToast(`已生成版本 ${lastVer}`);
+      setLastCommandNote(`已顺序执行 ${toRun.length} 步，当前快照 ${lastVer}`);
+      showToast(`全部完成 · ${lastVer}`);
     } finally {
+      setActiveStepId(null);
       setIsRunning(false);
+      abortRef.current = null;
+    }
+  };
+
+  const handleRunNextStep = () => {
+    if (isRunning) return;
+    const nextStep = planSteps.find((s) => checkedStepIds.has(s.id) && !executedStepMap[s.id]);
+    if (!nextStep) return;
+    const res = executeSingleStep(nextStep);
+    setLastCommandNote(
+      res.ok
+        ? `已执行「${nextStep.title}」→ ${res.version}（变更 ${res.changedCells ?? 0} 处）`
+        : `护栏拦截：${res.errorMsg || '未执行'}`,
+    );
+  };
+
+  const handleResetV0 = () => {
+    if (isRunning) return;
+    const res = engineRef.current.rollbackSnapshot('v0');
+    if (res.ok) {
+      setExecutedStepMap({});
+      setActiveStepId(null);
+      setLastCommandNote('已重置至原始快照 v0');
+      syncMetaFromEngine();
+      showToast('已重置至 v0');
     }
   };
 
@@ -610,28 +461,89 @@ export function App() {
       return;
     }
     syncMetaFromEngine();
-    showToast(`已切换至快照 ${ver}（${res.title || ''}）`);
+    showToast(`查看快照 ${ver}`);
   };
 
-  const handleOpenArtifact = (tab: ArtifactTab, focusCol?: string) => {
-    if (focusCol) setVizCol(focusCol);
-    setArtifactTab(tab);
-    setArtifactOpen(true);
+  const runCustomCommand = async (rawCmd: string) => {
+    const cmd = rawCmd.trim();
+    if (!cmd || isRunning) return;
+    setIsRunning(true);
+    setCommandInput('');
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    let latestSummary = '';
+    let latestProse = '';
+
+    const callbacks = {
+      onTrace: (entry: { label: string; content: string }) => {
+        latestSummary = `${entry.label}：${entry.content}`;
+      },
+      onReasoningChunk: () => {},
+      onProse: (md: string) => {
+        latestProse = md;
+      },
+      onFinishTrace: (summary: string) => {
+        if (summary) latestSummary = summary;
+      },
+      onProposePlan: () => {},
+      onAddArtifact: () => {},
+      onSyncMeta: () => {
+        syncMetaFromEngine();
+      },
+    };
+
+    try {
+      if (hasLlmConfigured(config)) {
+        await runLlmAgentLoop(
+          engineRef.current,
+          config,
+          [{ role: 'user', content: cmd }],
+          cmd,
+          controller.signal,
+          callbacks,
+        );
+      } else {
+        await runLocalDiagnosticTurn(
+          engineRef.current,
+          config,
+          cmd,
+          controller.signal,
+          callbacks,
+        );
+      }
+      const firstLine = latestProse
+        .split('\n')
+        .map((l) => l.replace(/[`*_#>-]/g, '').trim())
+        .find((l) => l.length > 0);
+      setLastCommandNote(latestSummary || firstLine || `已处理指令：${cmd}`);
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setLastCommandNote(`执行异常：${msg}`);
+      }
+    } finally {
+      setIsRunning(false);
+      abortRef.current = null;
+      syncMetaFromEngine();
+    }
   };
 
   const handleNewChat = () => {
-    if (isRunning) {
-      abortRef.current?.abort();
-    }
+    if (isRunning) abortRef.current?.abort();
     engineRef.current.reset();
-    setTurns([]);
     setMeta(null);
     setStagedFile(null);
-    setArtifactOpen(false);
-    setVizCol('');
+    setPlanSteps([]);
+    setCheckedStepIds(new Set());
+    setExecutedStepMap({});
+    setActiveStepId(null);
+    setSelectedNumCol('');
+    setSelectedCatCol('');
     setWelcomeInput('');
-    setChatInput('');
-    showToast('已开始新会话');
+    setCommandInput('');
+    setLastCommandNote('');
+    showToast('已新建会话');
   };
 
   const activeSnap = meta ? meta.snapshots[meta.currentIdx] : null;
@@ -663,7 +575,7 @@ export function App() {
       />
 
       <main id="main-stage" className="main-stage">
-        <header className={`topbar ${inChat ? 'bordered' : ''}`}>
+        <header className={`topbar ${meta ? 'bordered' : ''}`}>
           <div className="topbar-left">
             {sidebarCollapsed && (
               <button
@@ -683,7 +595,7 @@ export function App() {
               <div className="session-pill">
                 <span className="mono session-file">{meta.filename}</span>
                 <span className="dim mono session-meta">
-                  {activeSnap?.ver || 'v0'} · {meta.splitMode === 'full_table' ? '整表' : `y=${meta.targetCol || '无'}`} · {activeSnap ? `${activeSnap.shape[0]}×${activeSnap.shape[1]}` : ''}
+                  {activeSnap?.ver || 'v0'} · {meta.splitMode === 'full_table' ? '整表' : `75/25 (y=${meta.targetCol})`} · {activeSnap ? `${activeSnap.shape[0]}×${activeSnap.shape[1]}` : ''}
                 </span>
               </div>
             )}
@@ -693,119 +605,105 @@ export function App() {
             {meta && (
               <button
                 type="button"
-                className={`btn-workspace ${artifactOpen ? 'active' : ''}`}
-                onClick={() => setArtifactOpen((prev) => !prev)}
+                className="btn-quiet"
+                onClick={() => fileInputRef.current?.click()}
               >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="3" y="3" width="18" height="18" rx="2.5" />
-                  <path d="M15 3v18" />
-                </svg>
-                <span>{artifactOpen ? '收起检验区' : '检验区'}</span>
+                更换数据集
               </button>
             )}
           </div>
         </header>
 
-        <div className="workspace-split">
-          <div className="chat-column">
-            {!inChat ? (
-              <div className="welcome-center">
-                <div className="welcome-inner">
-                  <div className="welcome-head">
-                    <h1 className="welcome-title">Datum</h1>
-                    <p className="welcome-sub">上传 CSV / Excel，自动防泄露清洗并导出 report.txt</p>
-                  </div>
-
-                  <ComposerCard
-                    value={welcomeInput}
-                    placeholder="拖入 CSV / Excel，或输入清洗要求…"
-                    rows={3}
-                    stagedFile={stagedFile}
-                    config={config}
-                    isRunning={isRunning}
-                    onChange={setWelcomeInput}
-                    onSend={() => void sendMessage(welcomeInput)}
-                    onStop={() => abortRef.current?.abort()}
-                    onTriggerUpload={() => fileInputRef.current?.click()}
-                    onDropFile={(f) => void handleFileUpload(f)}
-                    onRemoveStaged={() => setStagedFile(null)}
-                    onSwitchSheet={handleSwitchSheet}
-                    onOpenSettings={() => setSettingsOpen(true)}
-                  />
-
-                  <div className="sample-pills" aria-label="示例数据集">
-                    <button
-                      type="button"
-                      className="sample-pill"
-                      onClick={() => handleQuickSample('holdout_01_er_semicolon')}
-                    >
-                      <span>急诊分号表</span>
-                      <span className="sample-dim mono">295×11</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="sample-pill"
-                      onClick={() => handleQuickSample('clinical_aki_dirty')}
-                    >
-                      <span>高维泄露表</span>
-                      <span className="sample-dim mono">271×51</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="sample-pill"
-                      onClick={() => handleQuickSample('house_price_dirty')}
-                    >
-                      <span>回归缺失表</span>
-                      <span className="sample-dim mono">325×16</span>
-                    </button>
-                  </div>
-                </div>
+        {!meta ? (
+          <div className="welcome-center">
+            <div className="welcome-inner">
+              <div className="welcome-head">
+                <h1 className="welcome-title">Datum</h1>
+                <p className="welcome-sub">上传任意 CSV / Excel，可视化追踪每一步防泄露清洗</p>
               </div>
-            ) : (
-              <div className="chat-stage">
-                <div ref={chatScrollRef} className="chat-scroll">
-                  <ChatThread
-                    turns={turns}
-                    onExecutePlan={handleExecutePlan}
-                    onOpenArtifact={handleOpenArtifact}
-                  />
-                </div>
 
-                <div className="chat-composer-dock">
-                  <ComposerCard
-                    value={chatInput}
-                    placeholder="继续对话：例如“只对重度右偏列做稳健缩放”、“运行防泄露对抗检验”或输入自定义策略…"
-                    rows={2}
-                    stagedFile={stagedFile}
-                    config={config}
-                    isRunning={isRunning}
-                    onChange={setChatInput}
-                    onSend={() => void sendMessage(chatInput)}
-                    onStop={() => abortRef.current?.abort()}
-                    onTriggerUpload={() => fileInputRef.current?.click()}
-                    onDropFile={(f) => void handleFileUpload(f)}
-                    onRemoveStaged={() => setStagedFile(null)}
-                    onSwitchSheet={handleSwitchSheet}
-                    onOpenSettings={() => setSettingsOpen(true)}
-                  />
-                </div>
+              <ComposerCard
+                value={welcomeInput}
+                placeholder="拖入 CSV / Excel，或输入清洗要求…"
+                rows={3}
+                stagedFile={stagedFile}
+                config={config}
+                isRunning={isRunning}
+                onChange={setWelcomeInput}
+                onSend={() => void handleWelcomeSend()}
+                onStop={() => abortRef.current?.abort()}
+                onTriggerUpload={() => fileInputRef.current?.click()}
+                onDropFile={(f) => void handleFileUpload(f)}
+                onRemoveStaged={() => setStagedFile(null)}
+                onSwitchSheet={handleSwitchSheet}
+                onOpenSettings={() => setSettingsOpen(true)}
+              />
+
+              <div className="sample-pills" aria-label="示例数据集">
+                <button
+                  type="button"
+                  className="sample-pill"
+                  onClick={() => handleQuickSample('holdout_01_er_semicolon')}
+                >
+                  <span>急诊分号表</span>
+                  <span className="sample-dim mono">295×11</span>
+                </button>
+                <button
+                  type="button"
+                  className="sample-pill"
+                  onClick={() => handleQuickSample('clinical_aki_dirty')}
+                >
+                  <span>高维泄露表</span>
+                  <span className="sample-dim mono">271×51</span>
+                </button>
+                <button
+                  type="button"
+                  className="sample-pill"
+                  onClick={() => handleQuickSample('house_price_dirty')}
+                >
+                  <span>回归缺失表</span>
+                  <span className="sample-dim mono">325×16</span>
+                </button>
               </div>
-            )}
+            </div>
           </div>
-
-          <ArtifactPane
-            open={artifactOpen}
-            activeTab={artifactTab}
+        ) : (
+          <VisualStudio
             engine={engineRef.current}
             meta={meta}
-            strategy={config.strategy}
-            vizCol={vizCol}
-            onChangeTab={setArtifactTab}
-            onChangeVizCol={setVizCol}
-            onClose={() => setArtifactOpen(false)}
+            config={config}
+            planSteps={planSteps}
+            checkedStepIds={checkedStepIds}
+            executedStepMap={executedStepMap}
+            activeStepId={activeStepId}
+            isRunning={isRunning}
+            commandInput={commandInput}
+            lastCommandNote={lastCommandNote}
+            studioTab={studioTab}
+            selectedNumCol={selectedNumCol}
+            selectedCatCol={selectedCatCol}
+            onChangeTab={setStudioTab}
+            onSelectNumCol={setSelectedNumCol}
+            onSelectCatCol={setSelectedCatCol}
+            onToggleStep={(stepId) => {
+              setCheckedStepIds((prev) => {
+                const next = new Set(prev);
+                if (next.has(stepId)) next.delete(stepId);
+                else next.add(stepId);
+                return next;
+              });
+            }}
+            onRunAllSteps={() => void handleRunAllSteps()}
+            onRunNextStep={handleRunNextStep}
+            onResetV0={handleResetV0}
+            onSelectSnapshot={handleSelectSnapshot}
+            onChangeCommand={setCommandInput}
+            onSendCommand={() => void runCustomCommand(commandInput)}
+            onStop={() => abortRef.current?.abort()}
+            onOpenSettings={() => setSettingsOpen(true)}
             onToast={showToast}
           />
-        </div>
+        )}
       </main>
 
       <SettingsModal

@@ -30,6 +30,7 @@ import type {
   SnapshotRecord,
   SplitMode,
   StrategyPreference,
+  VisualDashboardData,
 } from './types';
 
 const CN_DATE_RE = /(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?/;
@@ -2153,6 +2154,374 @@ export class DatumSnapshotEngine {
   public getCurrentRecords(): { columns: string[]; rows: CellValue[][] } {
     const cur = this.getCurrentSnap();
     return { columns: [...cur.columns], rows: cur.rows.map((r) => [...r]) };
+  }
+
+  public getVisualDashboard(
+    requestedNumCol?: string,
+    requestedCatCol?: string,
+    skewThreshold = 1.5,
+  ): VisualDashboardData | null {
+    if (!this.hasDataset()) return null;
+    const s0 = this.snapshots[0];
+    const sc = this.getCurrentSnap();
+
+    const extraNullSet = new Set(this.extraNullTokens.map((t) => t.toLowerCase()));
+    const isDirtyNull = (v: CellValue): boolean => {
+      if (v === null || v === undefined) return true;
+      if (typeof v === 'number') return !Number.isFinite(v);
+      const low = String(v).trim().toLowerCase();
+      return low === '' || COMMON_NULL_TOKENS.has(low) || extraNullSet.has(low);
+    };
+
+    const countMissingSnap = (snap: SnapshotRecord) => {
+      let total = 0;
+      const byCol = new Map<string, number>();
+      for (let c = 0; c < snap.columns.length; c++) {
+        let cm = 0;
+        for (let r = 0; r < snap.rows.length; r++) {
+          if (isDirtyNull(snap.rows[r][c])) cm++;
+        }
+        byCol.set(snap.columns[c], cm);
+        total += cm;
+      }
+      return { total, byCol };
+    };
+
+    const countDupSnap = (snap: SnapshotRecord): number => {
+      const seen = new Set<string>();
+      let dups = 0;
+      for (let r = 0; r < snap.rows.length; r++) {
+        const k = rowKey(snap.rows[r]);
+        if (seen.has(k)) dups++;
+        else seen.add(k);
+      }
+      return dups;
+    };
+
+    const miss0 = countMissingSnap(s0);
+    const missC = countMissingSnap(sc);
+
+    // Union of column names weighted by missingBefore so even after One-Hot or drop, user sees missing reduction clearly
+    const allColCandidates = Array.from(new Set([...s0.columns, ...sc.columns]));
+    const missingByCol = allColCandidates
+      .map((col) => {
+        const mb = miss0.byCol.get(col) ?? 0;
+        const mn = sc.columns.includes(col) ? (missC.byCol.get(col) ?? 0) : 0;
+        return {
+          col,
+          missingBefore: mb,
+          missingNow: mn,
+          pctBefore: s0.rows.length > 0 ? Number(((mb / s0.rows.length) * 100).toFixed(1)) : 0,
+          pctNow: sc.rows.length > 0 ? Number(((mn / sc.rows.length) * 100).toFixed(1)) : 0,
+        };
+      })
+      .filter((x) => x.missingBefore > 0 || x.missingNow > 0)
+      .sort((a, b) => b.missingBefore - a.missingBefore || b.missingNow - a.missingNow)
+      .slice(0, 14);
+
+    // Cardinality / completeness view for zero-missing tables or quick structure overview
+    const cardinalityByCol = sc.columns
+      .slice(0, 14)
+      .map((col, cIdx) => {
+        const uniq = new Set<string>();
+        let nonNull = 0;
+        for (let r = 0; r < sc.rows.length; r++) {
+          const val = sc.rows[r][cIdx];
+          if (!isDirtyNull(val)) {
+            nonNull++;
+            uniq.add(String(val));
+          }
+        }
+        return {
+          col,
+          uniqueCount: uniq.size,
+          nonNullCount: nonNull,
+          colType: sc.colTypes[cIdx],
+        };
+      });
+
+    // Extract numeric vector (strictly Train rows in ml_split, or all rows in full_table; parses dirty numbers on v0 too)
+    const obsRowIndices = (snap: SnapshotRecord): number[] => {
+      const idx: number[] = [];
+      for (let r = 0; r < snap.rows.length; r++) {
+        if (this.splitMode === 'full_table' || snap.splitTags[r] === 'train') idx.push(r);
+      }
+      return idx.length > 0 ? idx : snap.rows.map((_, i) => i);
+    };
+
+    const obs0 = obsRowIndices(s0);
+    const obsC = obsRowIndices(sc);
+
+    const extractNumVec = (snap: SnapshotRecord, rowIds: number[], cIdx: number): number[] => {
+      if (cIdx < 0) return [];
+      const out: number[] = [];
+      for (const r of rowIds) {
+        const raw = snap.rows[r]?.[cIdx];
+        if (typeof raw === 'number') {
+          if (Number.isFinite(raw)) out.push(raw);
+        } else if (!isDirtyNull(raw)) {
+          const parsed = coerceNumericRough(raw);
+          if (Number.isFinite(parsed)) out.push(parsed);
+        }
+      }
+      return out;
+    };
+
+    const isNumericLikeCol = (snap: SnapshotRecord, rowIds: number[], cIdx: number): boolean => {
+      if (snap.colTypes[cIdx] === 'num') return true;
+      let nonNull = 0;
+      let parsedOk = 0;
+      const sampleR = rowIds.slice(0, 120);
+      for (const r of sampleR) {
+        const raw = snap.rows[r]?.[cIdx];
+        if (isDirtyNull(raw)) continue;
+        nonNull++;
+        if (Number.isFinite(coerceNumericRough(raw))) parsedOk++;
+      }
+      return nonNull >= 3 && parsedOk / nonNull >= 0.65;
+    };
+
+    const numCandidates0: string[] = [];
+    for (let c = 0; c < s0.columns.length; c++) {
+      if (isNumericLikeCol(s0, obs0, c)) numCandidates0.push(s0.columns[c]);
+    }
+    const numCandidatesC: string[] = [];
+    for (let c = 0; c < sc.columns.length; c++) {
+      if (isNumericLikeCol(sc, obsC, c) && !sc.columns[c].endsWith('__is_missing')) {
+        numCandidatesC.push(sc.columns[c]);
+      }
+    }
+
+    const numericCols = Array.from(new Set([...numCandidatesC, ...numCandidates0]));
+
+    const calcSkewForSnap = (snap: SnapshotRecord, rowIds: number[], colNames: string[]): number => {
+      let cnt = 0;
+      for (const col of colNames) {
+        const ci = snap.columns.indexOf(col);
+        if (ci < 0 || col === this.targetCol) continue;
+        const vals = extractNumVec(snap, rowIds, ci);
+        if (vals.length < 8) continue;
+        const uniq = new Set(vals).size;
+        if (uniq <= 2) continue;
+        const st = calcStats(vals);
+        if (!st.empty && Math.abs(st.skew) >= skewThreshold) cnt++;
+      }
+      return cnt;
+    };
+
+    const skewBadges = numericCols
+      .filter((col) => col !== this.targetCol)
+      .map((col) => {
+        const ci = sc.columns.indexOf(col);
+        const vals = ci >= 0 ? extractNumVec(sc, obsC, ci) : extractNumVec(s0, obs0, s0.columns.indexOf(col));
+        const st = calcStats(vals);
+        return {
+          col,
+          skew: st.empty ? 0 : Number(st.skew.toFixed(2)),
+          outliers: st.empty ? 0 : st.iqrOutliers,
+        };
+      })
+      .sort((a, b) => Math.abs(b.skew) - Math.abs(a.skew) || b.outliers - a.outliers)
+      .slice(0, 12);
+
+    const defaultNumCol =
+      (requestedNumCol && numericCols.includes(requestedNumCol) ? requestedNumCol : '') ||
+      skewBadges[0]?.col ||
+      numericCols[0] ||
+      '';
+
+    // Real Distribution Compare (v0 vs current) on defaultNumCol
+    const ci0Dist = s0.columns.indexOf(defaultNumCol);
+    const ciCDist = sc.columns.indexOf(defaultNumCol);
+    const rawVals0 = extractNumVec(s0, obs0, ci0Dist);
+    const rawValsC = ciCDist >= 0 ? extractNumVec(sc, obsC, ciCDist) : rawVals0;
+    const beforeStats = calcStats(rawVals0);
+    const afterStats = calcStats(rawValsC);
+
+    // Build shared or side-by-side histogram bin counts cleanly
+    const distLabels: string[] = [];
+    const distBeforeCounts: number[] = [];
+    const distAfterCounts: number[] = [];
+    if (!afterStats.empty) {
+      const bins = Math.min(12, Math.max(5, afterStats.counts.length || 8));
+      const allEmptyBefore = beforeStats.empty;
+      // Align ranges if scales are comparable; otherwise normalize onto quantile/min-max or split cleanly
+      const scaleRatio =
+        !allEmptyBefore && beforeStats.std > 1e-6 && afterStats.std > 1e-6
+          ? Math.max(beforeStats.std / afterStats.std, afterStats.std / beforeStats.std)
+          : 1;
+      if (!allEmptyBefore && scaleRatio <= 3.5) {
+        const lo = Math.min(beforeStats.min, afterStats.min);
+        const hiRaw = Math.max(beforeStats.max, afterStats.max);
+        const hi = hiRaw === lo ? lo + 1 : hiRaw;
+        const step = (hi - lo) / bins;
+        for (let b = 0; b < bins; b++) {
+          const edge = lo + b * step;
+          distLabels.push(Math.abs(edge) >= 100 ? edge.toFixed(0) : Number(edge.toFixed(2)).toString());
+          distBeforeCounts.push(0);
+          distAfterCounts.push(0);
+        }
+        for (const v of rawVals0) {
+          const idx = Math.min(bins - 1, Math.max(0, Math.floor((v - lo) / step)));
+          distBeforeCounts[idx]++;
+        }
+        for (const v of rawValsC) {
+          const idx = Math.min(bins - 1, Math.max(0, Math.floor((v - lo) / step)));
+          distAfterCounts[idx]++;
+        }
+      } else {
+        // Scales diverged (e.g. RobustScaler/Yeo-Johnson changed units): map each series onto 10 percentile-normalized bins [10%..100%]
+        const nBins = 10;
+        const makeNormBins = (arr: number[], st: HistStats) => {
+          const counts = new Array<number>(nBins).fill(0);
+          if (st.empty || arr.length === 0) return counts;
+          const span = Math.max(1e-9, st.max - st.min);
+          for (const v of arr) {
+            const bi = Math.min(nBins - 1, Math.max(0, Math.floor(((v - st.min) / span) * nBins)));
+            counts[bi]++;
+          }
+          return counts;
+        };
+        for (let b = 0; b < nBins; b++) distLabels.push(`${b * 10}–${(b + 1) * 10}%`);
+        distBeforeCounts.push(...makeNormBins(rawVals0, beforeStats));
+        distAfterCounts.push(...makeNormBins(rawValsC, afterStats));
+      }
+    }
+
+    // Real Outlier Scatter on active snapshot (or v0 fallback if dropped)
+    const activeScatterSnap = ciCDist >= 0 ? sc : s0;
+    const activeScatterCi = ciCDist >= 0 ? ciCDist : ci0Dist;
+    const activeScatterObs = ciCDist >= 0 ? obsC : obs0;
+    const scatterRawPairs: Array<[number, number]> = [];
+    for (const r of activeScatterObs) {
+      if (activeScatterCi < 0) break;
+      const cell = activeScatterSnap.rows[r]?.[activeScatterCi];
+      const num = typeof cell === 'number' ? cell : coerceNumericRough(cell);
+      if (Number.isFinite(num)) scatterRawPairs.push([r + 1, num]);
+    }
+    const scatterStats = ciCDist >= 0 ? afterStats : beforeStats;
+    const lowerFence = Number((scatterStats.q1 - 1.5 * scatterStats.iqr).toFixed(4));
+    const upperFence = Number((scatterStats.q3 + 1.5 * scatterStats.iqr).toFixed(4));
+    const outlierPts: Array<[number, number]> = [];
+    const normalAll: Array<[number, number]> = [];
+    for (const pt of scatterRawPairs) {
+      if (scatterStats.iqr > 0 && (pt[1] < lowerFence || pt[1] > upperFence)) {
+        outlierPts.push(pt);
+      } else {
+        normalAll.push(pt);
+      }
+    }
+    const maxNormal = 320;
+    const normalStep = normalAll.length > maxNormal ? normalAll.length / maxNormal : 1;
+    const normalPts: Array<[number, number]> = [];
+    for (let i = 0; i < normalAll.length && normalPts.length < maxNormal; i += normalStep) {
+      normalPts.push(normalAll[Math.floor(i)]);
+    }
+
+    // Real Pearson correlation heatmap (top 10 numeric columns by non-zero variance in sc)
+    const corrCols = numCandidatesC
+      .map((col) => {
+        const ci = sc.columns.indexOf(col);
+        const vals = extractNumVec(sc, obsC, ci);
+        const st = calcStats(vals);
+        return { col, ci, std: st.std };
+      })
+      .filter((x) => x.std > 1e-9)
+      .slice(0, 10);
+    const corrLabels = corrCols.map((x) => x.col);
+    const corrPairs: Array<[number, number, number]> = [];
+    const corrVectors = corrCols.map((x) =>
+      obsC.map((r) => {
+        const v = sc.rows[r]?.[x.ci];
+        return typeof v === 'number' && Number.isFinite(v) ? v : coerceNumericRough(v);
+      }),
+    );
+    for (let i = 0; i < corrCols.length; i++) {
+      for (let j = 0; j < corrCols.length; j++) {
+        if (i === j) {
+          corrPairs.push([i, j, 1]);
+          continue;
+        }
+        const xs: number[] = [];
+        const ys: number[] = [];
+        for (let k = 0; k < obsC.length; k++) {
+          const a = corrVectors[i][k];
+          const b = corrVectors[j][k];
+          if (Number.isFinite(a) && Number.isFinite(b)) {
+            xs.push(a);
+            ys.push(b);
+          }
+        }
+        const rVal = xs.length >= 5 ? pearsonCorr(xs, ys) : 0;
+        corrPairs.push([i, j, Number((rVal !== null && Number.isFinite(rVal) ? rVal : 0).toFixed(2))]);
+      }
+    }
+
+    // Categorical frequencies (from active snapshot or original string columns if already OHE encoded)
+    const catColsC = sc.columns.filter((_, idx) => sc.colTypes[idx] === 'str');
+    const catCols0 = s0.columns.filter((_, idx) => s0.colTypes[idx] === 'str' && !isNumericLikeCol(s0, obs0, idx));
+    const categoricalCols = catColsC.length > 0 ? catColsC : catCols0;
+    const selectedCatCol =
+      (requestedCatCol && categoricalCols.includes(requestedCatCol) ? requestedCatCol : '') ||
+      categoricalCols[0] ||
+      '';
+    const catSnap = catColsC.includes(selectedCatCol) ? sc : s0;
+    const catCi = catSnap.columns.indexOf(selectedCatCol);
+    const freqMap = new Map<string, number>();
+    if (catCi >= 0) {
+      for (let r = 0; r < catSnap.rows.length; r++) {
+        const val = catSnap.rows[r][catCi];
+        const key = isDirtyNull(val) ? '(缺失)' : String(val).trim();
+        freqMap.set(key, (freqMap.get(key) ?? 0) + 1);
+      }
+    }
+    const categoryBars = Array.from(freqMap.entries())
+      .map(([label, count]) => ({ label, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    return {
+      currentVer: sc.ver,
+      splitMode: this.splitMode,
+      kpis: {
+        rowsBefore: s0.rows.length,
+        rowsNow: sc.rows.length,
+        colsBefore: s0.columns.length,
+        colsNow: sc.columns.length,
+        missingBefore: miss0.total,
+        missingNow: missC.total,
+        skewedBefore: calcSkewForSnap(s0, obs0, numCandidates0),
+        skewedNow: calcSkewForSnap(sc, obsC, numCandidatesC),
+        duplicatesBefore: countDupSnap(s0),
+        duplicatesNow: countDupSnap(sc),
+      },
+      missingByCol,
+      cardinalityByCol,
+      correlation: { labels: corrLabels, pairs: corrPairs },
+      selectedNumCol: defaultNumCol,
+      numericCols,
+      skewBadges,
+      distCompare: {
+        labels: distLabels,
+        beforeCounts: distBeforeCounts,
+        afterCounts: distAfterCounts,
+        beforeStats,
+        afterStats,
+      },
+      outlierScatter: {
+        col: defaultNumCol,
+        normalPoints: normalPts,
+        outlierPoints: outlierPts.slice(0, 200),
+        q1: scatterStats.q1,
+        median: scatterStats.median,
+        q3: scatterStats.q3,
+        lowerFence,
+        upperFence,
+      },
+      categoricalCols,
+      selectedCatCol,
+      categoryBars,
+    };
   }
 
   public getExecContext(): { mode: ExecMode; ver: string; filename: string } {

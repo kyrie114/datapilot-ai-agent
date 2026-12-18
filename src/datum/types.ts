@@ -266,3 +266,60 @@ export interface AdversarialAuditResult {
   trainParamsIntact: boolean;
   note: string;
 }
+
+export interface VisualDashboardData {
+  currentVer: string;
+  splitMode: SplitMode;
+  kpis: {
+    rowsBefore: number;
+    rowsNow: number;
+    colsBefore: number;
+    colsNow: number;
+    missingBefore: number;
+    missingNow: number;
+    skewedBefore: number;
+    skewedNow: number;
+    duplicatesBefore: number;
+    duplicatesNow: number;
+  };
+  missingByCol: Array<{
+    col: string;
+    missingBefore: number;
+    missingNow: number;
+    pctBefore: number;
+    pctNow: number;
+  }>;
+  cardinalityByCol: Array<{
+    col: string;
+    uniqueCount: number;
+    nonNullCount: number;
+    colType: 'num' | 'str';
+  }>;
+  correlation: {
+    labels: string[];
+    pairs: Array<[number, number, number]>;
+  };
+  selectedNumCol: string;
+  numericCols: string[];
+  skewBadges: Array<{ col: string; skew: number; outliers: number }>;
+  distCompare: {
+    labels: string[];
+    beforeCounts: number[];
+    afterCounts: number[];
+    beforeStats: HistStats;
+    afterStats: HistStats;
+  };
+  outlierScatter: {
+    col: string;
+    normalPoints: Array<[number, number]>;
+    outlierPoints: Array<[number, number]>;
+    q1: number;
+    median: number;
+    q3: number;
+    lowerFence: number;
+    upperFence: number;
+  };
+  categoricalCols: string[];
+  selectedCatCol: string;
+  categoryBars: Array<{ label: string; count: number }>;
+}
