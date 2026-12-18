@@ -44,9 +44,10 @@ export function ComposerCard({
   const llmReady = hasLlmConfigured(config);
   const modeLabel = llmReady
     ? config.connMode === 'proxy'
-      ? 'PROXY LLM'
-      : (config.model || 'DEEPSEEK').toUpperCase()
-    : 'LOCAL ENGINE';
+      ? '代理模型'
+      : config.model || 'DeepSeek'
+    : '本地';
+  const splitLabel = config.splitMode === 'full_table' ? '整表' : '75/25';
 
   return (
     <div
@@ -141,36 +142,30 @@ export function ComposerCard({
       <div className="composer-bar">
         <div className="composer-left">
           <button type="button" className="btn-attach" onClick={onTriggerUpload}>
-            <span className="mono">+</span>
-            <span>
-              载入数据<span className="attach-ext"> (.csv / .xlsx)</span>
-            </span>
+            <span>+ 上传文件</span>
           </button>
         </div>
 
         <div className="composer-right">
-          <button type="button" className="mode-indicator-btn mono" onClick={onOpenSettings} title="模型与策略设置">
+          <button type="button" className="mode-indicator-btn" onClick={onOpenSettings} title="模式与模型设置">
             <span className={`dot ${llmReady ? 'ready' : ''}`} />
-            <span>{modeLabel}</span>
+            <span>{splitLabel} · {modeLabel}</span>
           </button>
           <button
             type="button"
             className={`btn-send ${isRunning ? 'stop-mode' : ''}`}
             onClick={() => (isRunning ? onStop() : onSend())}
-            aria-label={isRunning ? '停止生成' : '执行指令'}
+            aria-label={isRunning ? '停止' : '发送'}
           >
             {isRunning ? (
-              <>
-                <span className="mono">STOP</span>
-              </>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                <rect x="5" y="5" width="14" height="14" rx="2" />
+              </svg>
             ) : (
-              <>
-                <span>执行</span>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="square">
-                  <line x1="5" y1="12" x2="19" y2="12" />
-                  <polyline points="12 5 19 12 12 19" />
-                </svg>
-              </>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                <line x1="12" y1="19" x2="12" y2="5" />
+                <polyline points="5 12 12 5 19 12" />
+              </svg>
             )}
           </button>
         </div>

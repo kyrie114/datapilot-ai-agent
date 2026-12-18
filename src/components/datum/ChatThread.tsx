@@ -109,9 +109,7 @@ function PlanCard({ title, steps, executed, onExecute }: PlanCardProps) {
     <div className="plan-matrix">
       <div className="plan-matrix-header">
         <span className="plan-title">{title}</span>
-        <span className="mono plan-count">
-          {checkedIds.size}/{steps.length} SELECTED
-        </span>
+        <span className="plan-count mono">已选 {checkedIds.size}/{steps.length}</span>
       </div>
       <div className="plan-list">
         {steps.map((st, idx) => (
@@ -122,7 +120,7 @@ function PlanCard({ title, steps, executed, onExecute }: PlanCardProps) {
               checked={checkedIds.has(st.id)}
               onChange={() => toggle(st.id)}
             />
-            <span className="plan-idx mono">{String(idx + 1).padStart(2, '0')}</span>
+            <span className="plan-idx mono">{idx + 1}</span>
             <div className="plan-item-body">
               <div className="plan-item-title">{st.title}</div>
               <div className="plan-item-desc">{st.desc}</div>
@@ -140,7 +138,7 @@ function PlanCard({ title, steps, executed, onExecute }: PlanCardProps) {
             onExecute(selected);
           }}
         >
-          {executed ? '已按序执行完成' : '确认并执行所选步骤 →'}
+          {executed ? '已执行' : '确认执行'}
         </button>
       </div>
     </div>
@@ -156,15 +154,14 @@ interface ChatThreadProps {
 export function ChatThread({ turns, onExecutePlan, onOpenArtifact }: ChatThreadProps) {
   return (
     <div className="execution-stream">
-      {turns.map((turn, tIdx) =>
+      {turns.map((turn) =>
         turn.role === 'user' ? (
           <div key={turn.id} className="directive-block">
-            <div className="directive-meta">
-              <span className="directive-tag mono">DIRECTIVE #{String(Math.floor(tIdx / 2) + 1).padStart(2, '0')}</span>
-              {turn.fileLabel && (
+            {turn.fileLabel && (
+              <div className="directive-meta">
                 <span className="directive-file mono">{turn.fileLabel}</span>
-              )}
-            </div>
+              </div>
+            )}
             <div className="directive-text">{turn.text}</div>
           </div>
         ) : (
@@ -172,7 +169,7 @@ export function ChatThread({ turns, onExecutePlan, onOpenArtifact }: ChatThreadP
             <div className="dossier-header">
               <span className="dossier-brand">
                 <DatumGridMark size={15} />
-                <span className="mono">DATUM // ENGINE</span>
+                <span>Datum</span>
               </span>
               {turn.isThinking && turn.traces.length === 0 && !turn.text && (
                 <span className="calibration-bar" aria-label="正在分析">
@@ -186,14 +183,14 @@ export function ChatThread({ turns, onExecutePlan, onOpenArtifact }: ChatThreadP
                 <summary className="trace-summary">
                   <span className="trace-summary-left">
                     <span className={`trace-indicator ${turn.traceSummary ? 'done' : ''}`} />
-                    <span>{turn.traceSummary || '正在剖析数据结构…'}</span>
+                    <span>{turn.traceSummary || '正在分析…'}</span>
                   </span>
-                  <span className="mono trace-step-count">{turn.traces.length} OPS</span>
+                  <span className="mono trace-step-count">{turn.traces.length} 步</span>
                 </summary>
                 <div className="trace-body">
                   {turn.traces.map((tr, i) => (
                     <div key={i} className="trace-step">
-                      <div className={`trace-step-label mono ${tr.kind === 'ok' ? 'ok' : tr.kind === 'err' ? 'err' : tr.kind === 'warn' ? 'warn' : ''}`}>
+                      <div className={`trace-step-label ${tr.kind === 'ok' ? 'ok' : tr.kind === 'err' ? 'err' : tr.kind === 'warn' ? 'warn' : ''}`}>
                         {tr.label}
                       </div>
                       {tr.kind === 'code' || tr.kind === 'err' ? (
@@ -216,7 +213,7 @@ export function ChatThread({ turns, onExecutePlan, onOpenArtifact }: ChatThreadP
 
             {turn.planSteps && turn.planSteps.length > 0 && (
               <PlanCard
-                title={turn.planTitle || '动态预处理方案矩阵'}
+                title={turn.planTitle || '建议预处理方案'}
                 steps={turn.planSteps}
                 executed={turn.planExecuted}
                 onExecute={(sel) => onExecutePlan(turn.id, sel)}
@@ -232,7 +229,6 @@ export function ChatThread({ turns, onExecutePlan, onOpenArtifact }: ChatThreadP
                     className="art-plate"
                     onClick={() => onOpenArtifact(art.tab, art.focusCol)}
                   >
-                    <span className="art-plate-idx mono">{String(i + 1).padStart(2, '0')}</span>
                     <div className="art-plate-text">
                       <span className="art-plate-title">{art.title}</span>
                       <span className="art-plate-sub">{art.subtitle}</span>

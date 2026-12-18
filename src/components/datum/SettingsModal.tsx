@@ -83,14 +83,11 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
         aria-labelledby="settingsTitle"
       >
         <div className="modal-header">
-          <div className="modal-title-group">
-            <span className="mono modal-kicker">SYSTEM CONFIGURATION</span>
-            <h2 className="modal-title" id="settingsTitle">
-              参数与策略设置
-            </h2>
-          </div>
+          <h2 className="modal-title" id="settingsTitle">
+            设置
+          </h2>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭设置">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="square">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
               <line x1="18" y1="6" x2="6" y2="18" />
               <line x1="6" y1="6" x2="18" y2="18" />
             </svg>
@@ -105,7 +102,7 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
             className={`modal-tab ${tab === 'model' ? 'active' : ''}`}
             onClick={() => setTab('model')}
           >
-            01 · 推理引擎
+            模型
           </button>
           <button
             type="button"
@@ -114,7 +111,7 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
             className={`modal-tab ${tab === 'policy' ? 'active' : ''}`}
             onClick={() => setTab('policy')}
           >
-            02 · 预处理策略与护栏
+            策略
           </button>
         </div>
 
@@ -128,7 +125,7 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
                   onClick={() => setDraft({ ...draft, connMode: 'direct' })}
                 >
                   <div className="mode-choice-title">直连 API</div>
-                  <div className="mode-choice-sub">使用个人 API Key（留空自动启用零 Key 本地引擎）</div>
+                  <div className="mode-choice-sub">留空即启用免 Key 本地引擎</div>
                 </button>
                 <button
                   type="button"
@@ -136,7 +133,7 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
                   onClick={() => setDraft({ ...draft, connMode: 'proxy' })}
                 >
                   <div className="mode-choice-title">代理转发</div>
-                  <div className="mode-choice-sub">连接自定义 OpenAI 兼容服务端代理</div>
+                  <div className="mode-choice-sub">连接自定义兼容服务端点</div>
                 </button>
               </div>
 
@@ -175,7 +172,7 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
               </div>
 
               <div className="field-group">
-                <label htmlFor="cfgModel">模型标识</label>
+                <label htmlFor="cfgModel">模型名称</label>
                 <input
                   id="cfgModel"
                   type="text"
@@ -200,15 +197,15 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
                     type="password"
                     value={draft.apiKey}
                     onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
-                    placeholder="sk-... (留空即启用免 Key 本地规则智能体)"
+                    placeholder="sk-... (留空即使用免 Key 本地引擎)"
                   />
                 </div>
               )}
 
               <div className="tool-toggle-item">
                 <div>
-                  <div className="tool-toggle-name">流式推理思考链</div>
-                  <div className="tool-toggle-desc">实时展示模型诊断推导过程</div>
+                  <div className="tool-toggle-name">流式深度思考</div>
+                  <div className="tool-toggle-desc">展示模型推理链</div>
                 </div>
                 <label className="switch-label">
                   <input
@@ -238,51 +235,51 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
           {tab === 'policy' && (
             <div key="policy" className="modal-panel">
               <div className="field-group">
-                <label>数据切分边界（防泄露 vs 整表）</label>
+                <label>工作模式</label>
                 <div className="mode-switch-row">
                   <button
                     type="button"
                     className={`mode-choice ${(draft.splitMode ?? 'ml_split') === 'ml_split' ? 'active' : ''}`}
                     onClick={() => setDraft({ ...draft, splitMode: 'ml_split' })}
                   >
-                    <div className="mode-choice-title">防泄露 ML 切分 (75/25)</div>
-                    <div className="mode-choice-sub">先切分，仅在 Train 拟合后应用于 Test</div>
+                    <div className="mode-choice-title">防泄露 75/25</div>
+                    <div className="mode-choice-sub">先切分，仅在 Train 拟合</div>
                   </button>
                   <button
                     type="button"
                     className={`mode-choice ${draft.splitMode === 'full_table' ? 'active' : ''}`}
                     onClick={() => setDraft({ ...draft, splitMode: 'full_table' })}
                   >
-                    <div className="mode-choice-title">整表直接清洗 (单表)</div>
-                    <div className="mode-choice-sub">全表直接清洗并导出 cleaned_dataset.csv</div>
+                    <div className="mode-choice-title">整表直接清洗</div>
+                    <div className="mode-choice-sub">全表处理并导出单表</div>
                   </button>
                 </div>
               </div>
 
               <div className="field-group">
-                <label>计划执行方式</label>
+                <label>执行方式</label>
                 <div className="mode-switch-row">
                   <button
                     type="button"
                     className={`mode-choice ${draft.execMode === 'plan_first' ? 'active' : ''}`}
                     onClick={() => setDraft({ ...draft, execMode: 'plan_first' })}
                   >
-                    <div className="mode-choice-title">Plan-First 确认</div>
-                    <div className="mode-choice-sub">先生成方案矩阵并等待用户勾选确认</div>
+                    <div className="mode-choice-title">先出方案</div>
+                    <div className="mode-choice-sub">生成计划并等待勾选确认</div>
                   </button>
                   <button
                     type="button"
                     className={`mode-choice ${draft.execMode === 'auto' ? 'active' : ''}`}
                     onClick={() => setDraft({ ...draft, execMode: 'auto' })}
                   >
-                    <div className="mode-choice-title">全自动执行</div>
-                    <div className="mode-choice-sub">自动诊断、修复、拟合变换并输出快照</div>
+                    <div className="mode-choice-title">自动执行</div>
+                    <div className="mode-choice-sub">直接诊断修复并产出快照</div>
                   </button>
                 </div>
               </div>
 
               <div className="field-group">
-                <label>Tier-2 统计学策略</label>
+                <label>统计策略</label>
                 <div className="mode-switch-row">
                   <button
                     type="button"
@@ -297,8 +294,8 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
                     className={`mode-choice ${draft.strategy === 'traditional' ? 'active' : ''}`}
                     onClick={() => setDraft({ ...draft, strategy: 'traditional' })}
                   >
-                    <div className="mode-choice-title">1.5×IQR 封顶 + 标准化</div>
-                    <div className="mode-choice-sub">传统中位数填补 + IQR Capping + StandardScaler</div>
+                    <div className="mode-choice-title">IQR 封顶 + 标准化</div>
+                    <div className="mode-choice-sub">中位数填补 + 1.5×IQR + StandardScaler</div>
                   </button>
                 </div>
               </div>
@@ -346,7 +343,7 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
                 </div>
                 <div className="tool-toggle-item">
                   <div>
-                    <div className="tool-toggle-name">自动拦截事后泄露 / 连续 ID / 常量列</div>
+                    <div className="tool-toggle-name">拦截事后泄露 / 连续 ID / 常量列</div>
                   </div>
                   <label className="switch-label">
                     <input
@@ -418,7 +415,7 @@ export function SettingsModal({ open, config, onClose, onSave, onToast }: Settin
                 onToast('设置已保存');
               }}
             >
-              保存设置
+              保存
             </button>
           </div>
         </div>

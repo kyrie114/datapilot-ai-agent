@@ -272,11 +272,11 @@ export function ArtifactPane({
         <div className="segmented artifact-segmented" role="tablist" aria-label="工作区视图切换">
           {(
             [
-              ['viz', '01 分布'],
-              ['audit', '02 审计'],
-              ['code', '03 代码'],
-              ['report', '04 报告'],
-              ['diff', '05 数据'],
+              ['viz', '分布'],
+              ['audit', '审计'],
+              ['code', '代码'],
+              ['report', '报告'],
+              ['diff', '数据'],
             ] as const
           ).map(([id, label]) => (
             <button

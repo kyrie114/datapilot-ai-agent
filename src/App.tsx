@@ -141,7 +141,6 @@ export function App() {
   const [artifactTab, setArtifactTab] = useState<ArtifactTab>('viz');
   const [vizCol, setVizCol] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [cardDragOver, setCardDragOver] = useState(false);
   const [toastMsg, setToastMsg] = useState('');
   const [toastShow, setToastShow] = useState(false);
 
@@ -624,50 +623,34 @@ export function App() {
                 aria-label="展开侧边栏"
                 onClick={() => setSidebarCollapsed(false)}
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="square">
-                  <rect x="3" y="4" width="18" height="16" />
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <rect x="3" y="4" width="18" height="16" rx="2.5" />
                   <path d="M9 4v16" />
                 </svg>
               </button>
             )}
-            <div className="session-pill">
-              {meta ? (
-                <>
-                  <span className="mono session-file">{meta.filename}</span>
-                  <span className="dim mono session-meta">
-                    {activeSnap?.ver || 'v0'} · {meta.splitMode === 'full_table' ? 'FULL TABLE' : `Y=${meta.targetCol || 'NONE'}`} · {activeSnap ? `${activeSnap.shape[0]}×${activeSnap.shape[1]}` : ''}
-                  </span>
-                </>
-              ) : (
-                <span className="dim mono session-index">INDEX 00 · UNIVERSAL LEAK-FREE PREPROCESSOR</span>
-              )}
-            </div>
+            {meta && (
+              <div className="session-pill">
+                <span className="mono session-file">{meta.filename}</span>
+                <span className="dim mono session-meta">
+                  {activeSnap?.ver || 'v0'} · {meta.splitMode === 'full_table' ? '整表' : `y=${meta.targetCol || '无'}`} · {activeSnap ? `${activeSnap.shape[0]}×${activeSnap.shape[1]}` : ''}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="topbar-right">
-            {!meta && (
-              <>
-                <span className="topline-edition mono">VERIFIED // 2026</span>
-                <button
-                  type="button"
-                  className="btn-topbar-outline mono"
-                  onClick={() => setSettingsOpen(true)}
-                >
-                  参数与模型设置
-                </button>
-              </>
-            )}
             {meta && (
               <button
                 type="button"
                 className={`btn-workspace ${artifactOpen ? 'active' : ''}`}
                 onClick={() => setArtifactOpen((prev) => !prev)}
               >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="square">
-                  <rect x="3" y="3" width="18" height="18" />
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="2.5" />
                   <path d="M15 3v18" />
                 </svg>
-                <span>{artifactOpen ? '收起检验区' : '打开检验区'}</span>
+                <span>{artifactOpen ? '收起检验区' : '检验区'}</span>
               </button>
             )}
           </div>
@@ -676,180 +659,61 @@ export function App() {
         <div className="workspace-split">
           <div className="chat-column">
             {!inChat ? (
-              <div className="studio-landing">
-                <div className="landing-container">
-                  <div className="landing-grid">
-                    <section className="landing-manifest" aria-label="系统概览与指令入口">
-                      <div className="manifest-kicker mono">
-                        <span className="kicker-dot" aria-hidden="true" />
-                        <span>SWISS PRECISION · DATUM STUDIO 02</span>
-                      </div>
-
-                      <h1 className="welcome-title">
-                        任意表格
-                        <br />
-                        <span className="title-accent">零泄露重构</span>
-                      </h1>
-
-                      <p className="hero-description">
-                        面向机器学习与通用数据治理的防泄露预处理智能体。自动适配未知列名、复合字符对与多 Sheet 工作簿，全程严格隔离训练统计拟合边界，并同步导出逐列解释的 <code className="inline-code">report.txt</code> 与独立 Python 流水线。
-                      </p>
-
-                      {/* Motif: Live Calibration Datum Ruler */}
-                      <div className="calibration-ruler" aria-label="防泄露切分标尺">
-                        <div className="ruler-head mono">
-                          <span>CALIBRATION AXIS // 当前运行边界</span>
-                          <button
-                            type="button"
-                            className="ruler-toggle-btn mono"
-                            onClick={() => setSettingsOpen(true)}
-                          >
-                            {config.splitMode === 'full_table' ? 'MODE: FULL TABLE (切换)' : 'MODE: ML 75/25 SPLIT (切换)'}
-                          </button>
-                        </div>
-                        {config.splitMode === 'full_table' ? (
-                          <div className="ruler-track ruler-track--full">
-                            <div className="ruler-seg ruler-seg-full mono">
-                              <span>100% FULL TABLE DIRECT CLEAN</span>
-                              <span>NO HOLD-OUT SPLIT</span>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="ruler-track">
-                            <div className="ruler-seg ruler-seg-train mono">
-                              <span>75% TRAIN · FIT &amp; DEDUP ONLY</span>
-                            </div>
-                            <div className="ruler-divider" aria-hidden="true" />
-                            <div className="ruler-seg ruler-seg-test mono">
-                              <span>25% TEST · LOCKED</span>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="hero-composer-wrap">
-                        <ComposerCard
-                          value={welcomeInput}
-                          placeholder="输入清洗指令或拖拽文件至此（例如：自动探测分隔符、拆分 a/b 复合列、导出 report.txt）…"
-                          rows={2}
-                          stagedFile={stagedFile}
-                          config={config}
-                          isRunning={isRunning}
-                          onChange={setWelcomeInput}
-                          onSend={() => void sendMessage(welcomeInput)}
-                          onStop={() => abortRef.current?.abort()}
-                          onTriggerUpload={() => fileInputRef.current?.click()}
-                          onDropFile={(f) => void handleFileUpload(f)}
-                          onRemoveStaged={() => setStagedFile(null)}
-                          onSwitchSheet={handleSwitchSheet}
-                          onChangeStagedTarget={(targetCol) =>
-                            setStagedFile((prev) => (prev ? { ...prev, targetCol } : prev))
-                          }
-                          onChangeStagedTask={(taskType) =>
-                            setStagedFile((prev) => (prev ? { ...prev, taskType } : prev))
-                          }
-                          onOpenSettings={() => setSettingsOpen(true)}
-                        />
-                      </div>
-                    </section>
-
-                    <aside
-                      className={`ingestion-bay ${cardDragOver ? 'dragover' : ''}`}
-                      aria-label="数据集装载与快速试跑"
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        setCardDragOver(true);
-                      }}
-                      onDragLeave={() => setCardDragOver(false)}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        setCardDragOver(false);
-                        const f = e.dataTransfer?.files?.[0];
-                        if (f) void handleFileUpload(f);
-                      }}
-                    >
-                      <span className="reg-mark reg-tl" aria-hidden="true">+</span>
-                      <span className="reg-mark reg-tr" aria-hidden="true">+</span>
-                      <span className="reg-mark reg-bl" aria-hidden="true">+</span>
-                      <span className="reg-mark reg-br" aria-hidden="true">+</span>
-
-                      <div className="bay-header mono">
-                        <span>ZONE 01 · UNIVERSAL INGESTION</span>
-                        <span>LOCAL SANDBOX</span>
-                      </div>
-
-                      <div className="bay-drop-core">
-                        <h2 className="bay-title">载入任意 CSV / Excel</h2>
-                        <p className="bay-sub">
-                          支持任意表头行数、分号分隔、GB18030 编码、多 Sheet 工作簿及 <code className="inline-code">a/b</code> 复合数值字段。
-                        </p>
-
-                        <button
-                          type="button"
-                          className="btn-signal bay-upload-btn"
-                          onClick={() => fileInputRef.current?.click()}
-                        >
-                          <span>选择本地文件</span>
-                          <span className="mono">.CSV / .XLSX</span>
-                        </button>
-
-                        <div className="bay-specs mono">
-                          <div><span>ENCODING</span><strong>UTF-8 / GBK / GB18030</strong></div>
-                          <div><span>KEY MODE</span><strong>免 API KEY 直用引擎</strong></div>
-                          <div><span>DELIVERABLE</span><strong>CSV + REPORT.TXT + .PY</strong></div>
-                        </div>
-                      </div>
-
-                      <div className="specimen-list" role="region" aria-label="异构基准样本快速验证">
-                        <div className="specimen-list-title mono">BENCHMARK SPECIMENS // 一键载入验证</div>
-                        <button
-                          type="button"
-                          className="specimen-row"
-                          onClick={() => handleQuickSample('holdout_01_er_semicolon')}
-                        >
-                          <span className="specimen-idx mono">01</span>
-                          <span className="specimen-name">分号分隔与前置脏表头</span>
-                          <span className="specimen-dims mono">295×11 →</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="specimen-row"
-                          onClick={() => handleQuickSample('clinical_aki_dirty')}
-                        >
-                          <span className="specimen-idx mono">02</span>
-                          <span className="specimen-name">高维含事后泄露指标表</span>
-                          <span className="specimen-dims mono">271×51 →</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="specimen-row"
-                          onClick={() => handleQuickSample('house_price_dirty')}
-                        >
-                          <span className="specimen-idx mono">03</span>
-                          <span className="specimen-name">重度偏态回归缺失脏表</span>
-                          <span className="specimen-dims mono">325×16 →</span>
-                        </button>
-                      </div>
-                    </aside>
+              <div className="welcome-center">
+                <div className="welcome-inner">
+                  <div className="welcome-head">
+                    <h1 className="welcome-title">Datum</h1>
+                    <p className="welcome-sub">上传 CSV / Excel，自动防泄露清洗并导出 report.txt</p>
                   </div>
 
-                  {/* Asymmetric Technical Ledger (5fr / 4fr / 3fr) */}
-                  <div className="spec-ledger" aria-label="工程保证准则">
-                    <div className="ledger-cell ledger-cell--wide">
-                      <span className="ledger-idx mono">SPEC 01</span>
-                      <strong>全域数据结构自适配</strong>
-                      <p>零硬编码字段名称，自动探测复合斜杠列拆分、无命名连续自增 ID 与字符串二元/多分类目标标签。</p>
-                    </div>
-                    <div className="ledger-cell ledger-cell--mid">
-                      <span className="ledger-idx mono">SPEC 02</span>
-                      <strong>严格 FIT(TRAIN) 防泄露境界</strong>
-                      <p>先切分 75/25 锁定 Test 行数，仅用 Train 拟合并支持 100,000× 极值扰动对抗校验。</p>
-                    </div>
-                    <div className="ledger-cell ledger-cell--narrow">
-                      <span className="ledger-idx mono">SPEC 03</span>
-                      <strong>三件套双轨交付</strong>
-                      <p>cleaned.csv + report.txt 逐列依据 + 可脱离运行的 sklearn .py 脚本。</p>
-                    </div>
+                  <ComposerCard
+                    value={welcomeInput}
+                    placeholder="拖入 CSV / Excel，或输入清洗要求…"
+                    rows={3}
+                    stagedFile={stagedFile}
+                    config={config}
+                    isRunning={isRunning}
+                    onChange={setWelcomeInput}
+                    onSend={() => void sendMessage(welcomeInput)}
+                    onStop={() => abortRef.current?.abort()}
+                    onTriggerUpload={() => fileInputRef.current?.click()}
+                    onDropFile={(f) => void handleFileUpload(f)}
+                    onRemoveStaged={() => setStagedFile(null)}
+                    onSwitchSheet={handleSwitchSheet}
+                    onChangeStagedTarget={(targetCol) =>
+                      setStagedFile((prev) => (prev ? { ...prev, targetCol } : prev))
+                    }
+                    onChangeStagedTask={(taskType) =>
+                      setStagedFile((prev) => (prev ? { ...prev, taskType } : prev))
+                    }
+                    onOpenSettings={() => setSettingsOpen(true)}
+                  />
+
+                  <div className="sample-pills" aria-label="示例数据集">
+                    <button
+                      type="button"
+                      className="sample-pill"
+                      onClick={() => handleQuickSample('holdout_01_er_semicolon')}
+                    >
+                      <span>急诊分号表</span>
+                      <span className="sample-dim mono">295×11</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="sample-pill"
+                      onClick={() => handleQuickSample('clinical_aki_dirty')}
+                    >
+                      <span>高维泄露表</span>
+                      <span className="sample-dim mono">271×51</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="sample-pill"
+                      onClick={() => handleQuickSample('house_price_dirty')}
+                    >
+                      <span>回归缺失表</span>
+                      <span className="sample-dim mono">325×16</span>
+                    </button>
                   </div>
                 </div>
               </div>
