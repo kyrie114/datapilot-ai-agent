@@ -110,7 +110,7 @@ function HistBoxplotSvg({ hist, color }: { hist: HistStats; color: string }) {
             </rect>
           );
         })}
-        <line x1={4} y1={boxY} x2={W - 4} y2={boxY} stroke="#D4D1C7" strokeWidth={1.5} />
+        <line x1={4} y1={boxY} x2={W - 4} y2={boxY} stroke="#D4D6DC" strokeWidth={1.5} />
         <rect
           x={xQ1}
           y={boxY - 4}
@@ -269,20 +269,21 @@ export function ArtifactPane({
   return (
     <aside className={`artifact-pane ${open ? 'open' : ''}`}>
       <div className="artifact-header">
-        <div className="segmented artifact-segmented" role="tablist">
+        <div className="segmented artifact-segmented" role="tablist" aria-label="工作区视图切换">
           {(
             [
-              ['viz', '分布'],
-              ['audit', '审计'],
-              ['code', '代码'],
-              ['report', '报告'],
-              ['diff', '数据'],
+              ['viz', '01 分布'],
+              ['audit', '02 审计'],
+              ['code', '03 代码'],
+              ['report', '04 报告'],
+              ['diff', '05 数据'],
             ] as const
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
-              aria-pressed={activeTab === id}
+              role="tab"
+              aria-selected={activeTab === id}
               className={`artifact-tab ${activeTab === id ? 'active' : ''}`}
               onClick={() => onChangeTab(id)}
             >
@@ -290,8 +291,8 @@ export function ArtifactPane({
             </button>
           ))}
         </div>
-        <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭工作区">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭检验区">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="square">
             <line x1="18" y1="6" x2="6" y2="18" />
             <line x1="6" y1="6" x2="18" y2="18" />
           </svg>
@@ -399,7 +400,7 @@ export function ArtifactPane({
                           {vizData.before.empty ? '' : `偏度 ${fmtStatNum(vizData.before.skew)} · 离群 ${vizData.before.iqrOutliers} 个`}
                         </span>
                       </div>
-                      <HistBoxplotSvg hist={vizData.before} color="#8C8980" />
+                      <HistBoxplotSvg hist={vizData.before} color="#5C6270" />
                     </div>
 
                     <div className="chart-card">
@@ -409,7 +410,7 @@ export function ArtifactPane({
                           偏度 {fmtStatNum(vizData.after.skew)} · 离群 {vizData.after.iqrOutliers} 个
                         </span>
                       </div>
-                      <HistBoxplotSvg hist={vizData.after} color="#C96442" />
+                      <HistBoxplotSvg hist={vizData.after} color="#0047FF" />
                     </div>
                   </>
                 )}
@@ -432,7 +433,7 @@ export function ArtifactPane({
                   </div>
                   <div className="metric-cell">
                     <div className="metric-label">Test 保全率</div>
-                    <div className="metric-val" style={{ color: 'var(--sem-ok-fg)' }}>
+                    <div className="metric-val" style={{ color: 'var(--ok)' }}>
                       {auditData.testRowsNow}/{auditData.testRowsBefore}
                     </div>
                   </div>
@@ -451,7 +452,7 @@ export function ArtifactPane({
                     <span>零数据泄露对抗检验（Test 极值污染 + 倒序）</span>
                     <button
                       type="button"
-                      className="btn-accent"
+                      className="btn-signal"
                       onClick={() => setAdvResult(engine.runAdversarialTest())}
                     >
                       运行对抗检验
@@ -523,7 +524,7 @@ export function ArtifactPane({
                                 style={{
                                   width: `${Math.max(4, pct)}%`,
                                   height: '100%',
-                                  background: d.psi >= 0.1 ? 'var(--sem-warn-fg)' : 'var(--accent)',
+                                  background: d.psi >= 0.1 ? 'var(--warn)' : 'var(--signal)',
                                 }}
                               />
                             </div>
@@ -544,16 +545,16 @@ export function ArtifactPane({
           <div key={`code-${curVer}`} className="artifact-panel">
             <div className="code-shell">
               <div className="code-shell-header">
-                <span className="mono" style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                <span className="mono" style={{ fontSize: 12, color: '#D4D6DC' }}>
                   &lt;/&gt; preprocess_pipeline.py · {curVer}
                 </span>
                 <div style={{ display: 'flex', gap: 6 }}>
-                  <button type="button" className="btn-quiet" onClick={handleCopyCode}>
+                  <button type="button" className="btn-dark-quiet" onClick={handleCopyCode}>
                     复制代码
                   </button>
                   <button
                     type="button"
-                    className="btn-quiet"
+                    className="btn-dark-quiet"
                     onClick={() => downloadBlob('preprocess_pipeline.py', codeText, 'text/x-python;charset=utf-8')}
                   >
                     下载 .py
@@ -610,8 +611,7 @@ export function ArtifactPane({
                 </button>
                 <button
                   type="button"
-                  className="btn-quiet"
-                  style={{ color: 'var(--accent)', borderColor: 'rgba(201, 100, 66, 0.36)' }}
+                  className="btn-signal-outline"
                   onClick={handleExportDualTrack}
                 >
                   双轨导出 (CSV+report.txt)
@@ -649,7 +649,7 @@ export function ArtifactPane({
                       setOnlyChanged(e.target.checked);
                       setDiffPage(0);
                     }}
-                    style={{ accentColor: 'var(--accent)' }}
+                    style={{ accentColor: 'var(--signal)' }}
                   />
                   仅看变更行
                 </label>
@@ -663,8 +663,7 @@ export function ArtifactPane({
                 </button>
                 <button
                   type="button"
-                  className="btn-quiet"
-                  style={{ color: 'var(--accent)', borderColor: 'rgba(201, 100, 66, 0.36)' }}
+                  className="btn-signal-outline"
                   onClick={handleExportDualTrack}
                 >
                   双轨导出
@@ -723,7 +722,7 @@ export function ArtifactPane({
                       {diffData.rows.map((r) => (
                         <tr key={r.idx}>
                           <td className="idx-col">{r.idx}</td>
-                          <td style={{ color: r.split === 'test' ? 'var(--accent)' : 'var(--ink-muted)' }}>{r.split}</td>
+                          <td className="mono" style={{ color: r.split === 'test' ? 'var(--signal-deep)' : 'var(--ink-muted)' }}>{r.split}</td>
                           {r.cells.map((cell, ci) =>
                             cell.c ? (
                               <td key={ci} className="changed">

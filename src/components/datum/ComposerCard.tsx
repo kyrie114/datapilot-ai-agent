@@ -44,9 +44,9 @@ export function ComposerCard({
   const llmReady = hasLlmConfigured(config);
   const modeLabel = llmReady
     ? config.connMode === 'proxy'
-      ? '代理模型'
-      : config.model || 'DeepSeek'
-    : '本地智能体';
+      ? 'PROXY LLM'
+      : (config.model || 'DEEPSEEK').toUpperCase()
+    : 'LOCAL ENGINE';
 
   return (
     <div
@@ -66,13 +66,14 @@ export function ComposerCard({
       {stagedFile && (
         <div className="staged-wrap">
           <div className="file-chip">
-            <span>{stagedFile.name}</span>
-            <span className="file-chip-meta">
+            <span className="file-chip-name mono">{stagedFile.name}</span>
+            <span className="file-chip-meta mono">
               {stagedFile.rowCountApprox}×{stagedFile.colCountApprox}
             </span>
             {stagedFile.sheetNames && stagedFile.sheetNames.length > 1 && (
               <select
                 aria-label="选择工作表"
+                className="chip-select"
                 value={stagedFile.activeSheet}
                 onChange={(e) => onSwitchSheet(e.target.value)}
               >
@@ -86,6 +87,7 @@ export function ComposerCard({
             {stagedFile.columns.length > 0 && (
               <select
                 aria-label="选择目标列"
+                className="chip-select"
                 value={stagedFile.targetCol}
                 onChange={(e) => onChangeStagedTarget(e.target.value)}
               >
@@ -99,6 +101,7 @@ export function ComposerCard({
             )}
             <select
               aria-label="选择任务类型"
+              className="chip-select"
               value={stagedFile.taskType}
               onChange={(e) => onChangeStagedTask(e.target.value as 'classification' | 'regression')}
             >
@@ -114,6 +117,7 @@ export function ComposerCard({
 
       <textarea
         ref={taRef}
+        aria-label="输入清洗指令"
         className="composer-textarea"
         rows={rows}
         value={value}
@@ -137,15 +141,15 @@ export function ComposerCard({
       <div className="composer-bar">
         <div className="composer-left">
           <button type="button" className="btn-attach" onClick={onTriggerUpload}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
-              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-            </svg>
-            <span>上传数据</span>
+            <span className="mono">+</span>
+            <span>
+              载入数据<span className="attach-ext"> (.csv / .xlsx)</span>
+            </span>
           </button>
         </div>
 
         <div className="composer-right">
-          <button type="button" className="mode-indicator-btn" onClick={onOpenSettings} title="模型与策略设置">
+          <button type="button" className="mode-indicator-btn mono" onClick={onOpenSettings} title="模型与策略设置">
             <span className={`dot ${llmReady ? 'ready' : ''}`} />
             <span>{modeLabel}</span>
           </button>
@@ -153,17 +157,20 @@ export function ComposerCard({
             type="button"
             className={`btn-send ${isRunning ? 'stop-mode' : ''}`}
             onClick={() => (isRunning ? onStop() : onSend())}
-            aria-label={isRunning ? '停止' : '发送'}
+            aria-label={isRunning ? '停止生成' : '执行指令'}
           >
             {isRunning ? (
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
-                <rect x="5" y="5" width="14" height="14" rx="2" />
-              </svg>
+              <>
+                <span className="mono">STOP</span>
+              </>
             ) : (
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-                <line x1="12" y1="19" x2="12" y2="5" />
-                <polyline points="5 12 12 5 19 12" />
-              </svg>
+              <>
+                <span>执行</span>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="square">
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                  <polyline points="12 5 19 12 12 19" />
+                </svg>
+              </>
             )}
           </button>
         </div>

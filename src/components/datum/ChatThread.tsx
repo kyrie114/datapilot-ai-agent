@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { ArtifactTab, ChatTurn, PlanStep } from '../../datum/types';
-import { DatumPrismMark } from './Sidebar';
+import { DatumGridMark } from './Sidebar';
 
 function escapeHtml(str: string): string {
   return String(str ?? '')
@@ -106,19 +106,25 @@ function PlanCard({ title, steps, executed, onExecute }: PlanCardProps) {
   };
 
   return (
-    <div className="plan-card">
-      <div className="plan-title">{title}</div>
+    <div className="plan-matrix">
+      <div className="plan-matrix-header">
+        <span className="plan-title">{title}</span>
+        <span className="mono plan-count">
+          {checkedIds.size}/{steps.length} SELECTED
+        </span>
+      </div>
       <div className="plan-list">
-        {steps.map((st) => (
-          <label key={st.id} className="plan-item">
+        {steps.map((st, idx) => (
+          <label key={st.id} className={`plan-item ${checkedIds.has(st.id) ? 'checked' : ''}`}>
             <input
               type="checkbox"
               disabled={executed}
               checked={checkedIds.has(st.id)}
               onChange={() => toggle(st.id)}
             />
-            <div>
-              <div>{st.title}</div>
+            <span className="plan-idx mono">{String(idx + 1).padStart(2, '0')}</span>
+            <div className="plan-item-body">
+              <div className="plan-item-title">{st.title}</div>
               <div className="plan-item-desc">{st.desc}</div>
             </div>
           </label>
@@ -127,14 +133,14 @@ function PlanCard({ title, steps, executed, onExecute }: PlanCardProps) {
       <div className="plan-actions">
         <button
           type="button"
-          className="btn-accent"
-          disabled={executed}
+          className="btn-signal"
+          disabled={executed || checkedIds.size === 0}
           onClick={() => {
             const selected = steps.filter((s) => checkedIds.has(s.id));
             onExecute(selected);
           }}
         >
-          {executed ? '已执行' : '确认执行'}
+          {executed ? '已按序执行完成' : '确认并执行所选步骤 →'}
         </button>
       </div>
     </div>
@@ -149,51 +155,45 @@ interface ChatThreadProps {
 
 export function ChatThread({ turns, onExecutePlan, onOpenArtifact }: ChatThreadProps) {
   return (
-    <div className="chat-thread">
-      {turns.map((turn) =>
+    <div className="execution-stream">
+      {turns.map((turn, tIdx) =>
         turn.role === 'user' ? (
-          <div key={turn.id} className="msg-user">
-            {turn.fileLabel && (
-              <div className="msg-user-file">
-                <span>{turn.fileLabel}</span>
-              </div>
-            )}
-            <div className="msg-user-bubble">{turn.text}</div>
+          <div key={turn.id} className="directive-block">
+            <div className="directive-meta">
+              <span className="directive-tag mono">DIRECTIVE #{String(Math.floor(tIdx / 2) + 1).padStart(2, '0')}</span>
+              {turn.fileLabel && (
+                <span className="directive-file mono">{turn.fileLabel}</span>
+              )}
+            </div>
+            <div className="directive-text">{turn.text}</div>
           </div>
         ) : (
-          <div key={turn.id} className="msg-agent">
-            {turn.isThinking && turn.traces.length === 0 && !turn.text && (
-              <div className="typing-dots" aria-label="加载中">
-                <span className="typing-dot" />
-                <span className="typing-dot" />
-                <span className="typing-dot" />
-              </div>
-            )}
-
-            {(!turn.isThinking || turn.traces.length > 0 || Boolean(turn.text)) && (
-              <div className="agent-header">
-                <span className="agent-avatar">
-                  <DatumPrismMark size={14} />
+          <div key={turn.id} className="dossier-block">
+            <div className="dossier-header">
+              <span className="dossier-brand">
+                <DatumGridMark size={15} />
+                <span className="mono">DATUM // ENGINE</span>
+              </span>
+              {turn.isThinking && turn.traces.length === 0 && !turn.text && (
+                <span className="calibration-bar" aria-label="正在分析">
+                  <span className="calibration-bar-fill" />
                 </span>
-                <span>Datum</span>
-              </div>
-            )}
+              )}
+            </div>
 
             {turn.traces.length > 0 && (
               <details className="trace-box" open={Boolean(turn.traceOpen)}>
                 <summary className="trace-summary">
                   <span className="trace-summary-left">
-                    <span className={`trace-spinner ${turn.traceSummary ? 'done' : ''}`} />
-                    <span>{turn.traceSummary || '正在分析…'}</span>
+                    <span className={`trace-indicator ${turn.traceSummary ? 'done' : ''}`} />
+                    <span>{turn.traceSummary || '正在剖析数据结构…'}</span>
                   </span>
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
-                    {turn.traces.length} 步
-                  </span>
+                  <span className="mono trace-step-count">{turn.traces.length} OPS</span>
                 </summary>
                 <div className="trace-body">
                   {turn.traces.map((tr, i) => (
                     <div key={i} className="trace-step">
-                      <div className={`trace-step-label ${tr.kind === 'ok' ? 'ok' : tr.kind === 'err' ? 'err' : tr.kind === 'warn' ? 'warn' : ''}`}>
+                      <div className={`trace-step-label mono ${tr.kind === 'ok' ? 'ok' : tr.kind === 'err' ? 'err' : tr.kind === 'warn' ? 'warn' : ''}`}>
                         {tr.label}
                       </div>
                       {tr.kind === 'code' || tr.kind === 'err' ? (
@@ -209,14 +209,14 @@ export function ChatThread({ turns, onExecutePlan, onOpenArtifact }: ChatThreadP
 
             {turn.text && (
               <div
-                className={`agent-prose ${turn.isStreaming ? 'streaming' : ''}`}
+                className={`dossier-prose ${turn.isStreaming ? 'streaming' : ''}`}
                 dangerouslySetInnerHTML={{ __html: renderMarkdownLite(turn.text) }}
               />
             )}
 
             {turn.planSteps && turn.planSteps.length > 0 && (
               <PlanCard
-                title={turn.planTitle || '建议预处理方案'}
+                title={turn.planTitle || '动态预处理方案矩阵'}
                 steps={turn.planSteps}
                 executed={turn.planExecuted}
                 onExecute={(sel) => onExecutePlan(turn.id, sel)}
@@ -224,17 +224,18 @@ export function ChatThread({ turns, onExecutePlan, onOpenArtifact }: ChatThreadP
             )}
 
             {turn.artifacts.length > 0 && (
-              <div className="artifact-cards">
+              <div className="artifact-plates">
                 {turn.artifacts.map((art, i) => (
                   <button
                     key={i}
                     type="button"
-                    className="art-chip"
+                    className="art-plate"
                     onClick={() => onOpenArtifact(art.tab, art.focusCol)}
                   >
-                    <div>
-                      <span className="art-chip-title">{art.title}</span>
-                      <span className="art-chip-sub">{art.subtitle}</span>
+                    <span className="art-plate-idx mono">{String(i + 1).padStart(2, '0')}</span>
+                    <div className="art-plate-text">
+                      <span className="art-plate-title">{art.title}</span>
+                      <span className="art-plate-sub">{art.subtitle}</span>
                     </div>
                   </button>
                 ))}
