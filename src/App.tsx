@@ -79,40 +79,84 @@ function loadStoredConfig(): AgentConfig {
   }
 }
 
-function guessTargetAndTask(headers: string[], rawCsv: string): {
+function guessTargetAndTask(
+  headers: string[],
+  rawCsv: string,
+  userPrompt?: string,
+): {
   targetCol: string;
   taskType: 'classification' | 'regression';
 } {
+  let parsed = parseRawCsv(rawCsv, ',', 0);
+  if (parsed.headers.length <= 1 && rawCsv.includes(';')) {
+    parsed = parseRawCsv(rawCsv, ';', 0);
+  }
+  const effectiveHeaders = parsed.headers.length > headers.length ? parsed.headers : headers;
   const preferredNames = [
     'target',
     'label',
     'y',
     'outcome',
     'critical_outcome',
+    'churn',
     'churned',
+    'depression',
+    'sleep_disorder',
+    'disorder',
+    'diagnosis',
+    'aki',
+    'survived',
+    'fraud',
+    'default',
     'equipment_fail',
     'price',
-    'aki',
+    'salary',
+    'class',
+    'risk',
   ];
-  const lowerHeaders = headers.map((h) => h.trim().toLowerCase());
-  let targetCol = headers[headers.length - 1] || '';
-  for (const cand of preferredNames) {
-    const idx = lowerHeaders.findIndex((h) => h === cand || h.endsWith(`_${cand}`));
-    if (idx !== -1) {
-      targetCol = headers[idx];
-      break;
+  const lowerHeaders = effectiveHeaders.map((h) => h.trim().toLowerCase());
+  let targetCol = '';
+
+  const promptText = (userPrompt || '').trim();
+  if (promptText && /(目标|预测|标签|target|label|y\s*=)/i.test(promptText)) {
+    const promptLower = promptText.toLowerCase();
+    for (let i = 0; i < effectiveHeaders.length; i++) {
+      const col = effectiveHeaders[i];
+      if (col && promptLower.includes(col.toLowerCase())) {
+        targetCol = col;
+        break;
+      }
     }
   }
-  const parsed = parseRawCsv(rawCsv, ',', 0);
+
+  if (!targetCol) {
+    for (const cand of preferredNames) {
+      const idx = lowerHeaders.findIndex((h) => h === cand || h.endsWith(`_${cand}`));
+      if (idx !== -1) {
+        targetCol = effectiveHeaders[idx];
+        break;
+      }
+    }
+  }
+
+  if (!targetCol) {
+    return { targetCol: '', taskType: 'classification' };
+  }
+
   const tIdx = parsed.headers.indexOf(targetCol);
   if (tIdx === -1) return { targetCol, taskType: 'classification' };
   const uniq = new Set<string>();
-  for (let i = 0; i < Math.min(parsed.rows.length, 150); i++) {
+  let hasNonNumeric = false;
+  for (let i = 0; i < Math.min(parsed.rows.length, 200); i++) {
     const val = (parsed.rows[i][tIdx] ?? '').trim();
-    if (val !== '') uniq.add(val);
+    if (!val) continue;
+    uniq.add(val);
+    if (Number.isNaN(Number(val.replace(/,/g, '')))) {
+      hasNonNumeric = true;
+    }
   }
   const taskType: 'classification' | 'regression' =
-    uniq.size > 0 && uniq.size <= 10 ? 'classification' : 'regression';
+    hasNonNumeric || (uniq.size > 0 && uniq.size <= 10) ? 'classification' : 'regression';
   return { targetCol, taskType };
 }
 
@@ -265,15 +309,21 @@ export function App() {
 
     const userText =
       text ||
-      `请分析「${pendingFile?.name}」并生成预处理方案（${pendingFile?.targetCol ? `目标列 y=${pendingFile.targetCol}` : '整表直接清洗'}）。`;
+      `请自动分析「${pendingFile?.name}」的数据结构并生成预处理方案。`;
 
     if (pendingFile) {
-      const effectiveMode = !pendingFile.targetCol.trim() ? 'full_table' : (config.splitMode ?? 'ml_split');
+      const inferred =
+        text && !pendingFile.targetCol
+          ? guessTargetAndTask(pendingFile.columns, pendingFile.rawCsv, text)
+          : { targetCol: pendingFile.targetCol, taskType: pendingFile.taskType };
+      const finalTargetCol = inferred.targetCol || pendingFile.targetCol;
+      const finalTaskType = inferred.targetCol ? inferred.taskType : pendingFile.taskType;
+      const effectiveMode = !finalTargetCol.trim() ? 'full_table' : (config.splitMode ?? 'ml_split');
       const loadRes = engineRef.current.loadFromRawCsv(
         pendingFile.name,
         pendingFile.rawCsv,
-        pendingFile.targetCol,
-        pendingFile.taskType,
+        finalTargetCol,
+        finalTaskType,
         effectiveMode,
       );
       if (!loadRes.ok) {
@@ -296,7 +346,7 @@ export function App() {
       role: 'user',
       text: userText,
       fileLabel: pendingFile
-        ? `${pendingFile.name} · ${pendingFile.targetCol ? `y=${pendingFile.targetCol}` : '整表清洗'} · ${pendingFile.rowCountApprox}×${pendingFile.colCountApprox}`
+        ? `${pendingFile.name} · ${pendingFile.rowCountApprox}×${pendingFile.colCountApprox}`
         : undefined,
       traces: [],
       artifacts: [],
@@ -680,12 +730,6 @@ export function App() {
                     onDropFile={(f) => void handleFileUpload(f)}
                     onRemoveStaged={() => setStagedFile(null)}
                     onSwitchSheet={handleSwitchSheet}
-                    onChangeStagedTarget={(targetCol) =>
-                      setStagedFile((prev) => (prev ? { ...prev, targetCol } : prev))
-                    }
-                    onChangeStagedTask={(taskType) =>
-                      setStagedFile((prev) => (prev ? { ...prev, taskType } : prev))
-                    }
                     onOpenSettings={() => setSettingsOpen(true)}
                   />
 
@@ -742,12 +786,6 @@ export function App() {
                     onDropFile={(f) => void handleFileUpload(f)}
                     onRemoveStaged={() => setStagedFile(null)}
                     onSwitchSheet={handleSwitchSheet}
-                    onChangeStagedTarget={(targetCol) =>
-                      setStagedFile((prev) => (prev ? { ...prev, targetCol } : prev))
-                    }
-                    onChangeStagedTask={(taskType) =>
-                      setStagedFile((prev) => (prev ? { ...prev, taskType } : prev))
-                    }
                     onOpenSettings={() => setSettingsOpen(true)}
                   />
                 </div>

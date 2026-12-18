@@ -16,8 +16,6 @@ interface ComposerCardProps {
   onDropFile: (file: File) => void;
   onRemoveStaged: () => void;
   onSwitchSheet: (sheetName: string) => void;
-  onChangeStagedTarget: (target: string) => void;
-  onChangeStagedTask: (task: 'classification' | 'regression') => void;
   onOpenSettings: () => void;
 }
 
@@ -35,8 +33,6 @@ export function ComposerCard({
   onDropFile,
   onRemoveStaged,
   onSwitchSheet,
-  onChangeStagedTarget,
-  onChangeStagedTask,
   onOpenSettings,
 }: ComposerCardProps) {
   const [dragover, setDragover] = useState(false);
@@ -85,30 +81,6 @@ export function ComposerCard({
                 ))}
               </select>
             )}
-            {stagedFile.columns.length > 0 && (
-              <select
-                aria-label="选择目标列"
-                className="chip-select"
-                value={stagedFile.targetCol}
-                onChange={(e) => onChangeStagedTarget(e.target.value)}
-              >
-                <option value="">y=无目标列(整表清洗)</option>
-                {stagedFile.columns.map((c) => (
-                  <option key={c} value={c}>
-                    y={c}
-                  </option>
-                ))}
-              </select>
-            )}
-            <select
-              aria-label="选择任务类型"
-              className="chip-select"
-              value={stagedFile.taskType}
-              onChange={(e) => onChangeStagedTask(e.target.value as 'classification' | 'regression')}
-            >
-              <option value="classification">分类</option>
-              <option value="regression">回归</option>
-            </select>
             <button type="button" className="file-chip-remove" onClick={onRemoveStaged} aria-label="移除文件">
               ×
             </button>
