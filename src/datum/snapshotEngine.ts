@@ -416,7 +416,7 @@ export class DatumSnapshotEngine {
     this.snapshots = [
       {
         ver: 'v0',
-        title: '原始数据',
+        title: '原始数据快照',
         code: '',
         columns: cols,
         colTypes,
@@ -723,8 +723,8 @@ export class DatumSnapshotEngine {
     if (profile.dirtyNumericCols.length > 0 || profile.dirtyDatetimeCols.length > 0 || profile.compositePairCols.length > 0) {
       steps.push({
         id: 'tier1_repair',
-        title: `Tier-1 格式标准化与字段拆解（${profile.dirtyNumericCols.length} 数值列 / ${profile.dirtyDatetimeCols.length} 日期列${profile.compositePairCols.length ? ` / ${profile.compositePairCols.length} 复合列` : ''}）`,
-        desc: `统一清理单位/科学计数法/欧式逗号小数、拆解复合数值对（如 a/b）及混合日期（${this.splitMode === 'full_table' ? '无状态格式规范化' : '双侧无状态执行，零分布泄露'}）`,
+        title: `模式解析与格式规范化（${profile.dirtyNumericCols.length} 数值列 / ${profile.dirtyDatetimeCols.length} 日期列${profile.compositePairCols.length ? ` / ${profile.compositePairCols.length} 复合列` : ''}）`,
+        desc: `单位抽取、日期拆解、复合数值对拆分与伪缺失标准化（${this.splitMode === 'full_table' ? '全量表无状态规范化' : '训练/测试双侧无状态执行，零分布泄露'}）`,
         checked: true,
         stepKind: 'tier1_repair',
         code: `# Tier-1 无状态格式修复与复合列拆解\nfor c in ${JSON.stringify(profile.dirtyNumericCols)}:\n    df[c] = parse_numeric_with_units(df[c])\nfor dt_col in ${JSON.stringify(profile.dirtyDatetimeCols)}:\n    df = expand_datetime_components(df, dt_col)\nfor pair_col in ${JSON.stringify(profile.compositePairCols)}:\n    df[[f"{pair_col}__part1", f"{pair_col}__part2"]] = split_numeric_pair(df[pair_col])`,
@@ -735,11 +735,11 @@ export class DatumSnapshotEngine {
     if (dropTargets.length > 0 || profile.trainDuplicates > 0) {
       steps.push({
         id: 'leakage_dedup',
-        title: `${scopeLabel}冗余/泄露拦截与去重（拦截 ${dropTargets.length} 列 · 去重 ${profile.trainDuplicates} 行）`,
+        title: `冗余特征剔除与去重（拦截 ${dropTargets.length} 列 · 去重 ${profile.trainDuplicates} 行）`,
         desc:
           this.splitMode === 'full_table'
-            ? '移除常量/ID/事后泄露列并清除整表完全重复行，消除冗余记录干扰'
-            : '严格在 Train 侧识别并移除事后泄露列/ID/常量列，仅对 Train 去重，Test 保持 100% 原行数不删行',
+            ? '剔除常量特征、唯一性标识符与疑似泄露列，并消除全量表重复记录'
+            : '仅在训练集拟合剔除疑似泄露/冗余列并去重，测试集保持样本完整性',
         checked: guardrails.interceptLeakage || profile.trainDuplicates > 0,
         stepKind: 'leakage_dedup',
         code:
@@ -755,8 +755,8 @@ export class DatumSnapshotEngine {
         id: 'impute_indicator',
         title:
           strategy === 'robust_indicator'
-            ? `${scopeLabel}拟合填补 + 保留缺失指示列（${mnarCount} 列呈 MNAR 关联）`
-            : `${scopeLabel}拟合中位数 / 众数填补（无缺失指示列）`,
+            ? `缺失值插补与缺失指示（${mnarCount} 列呈 MNAR 关联）`
+            : `缺失值插补（中位数 / 众数填充）`,
         desc:
           strategy === 'robust_indicator'
             ? `中位数在 ${scopeLabel} 拟合后填充缺失，并为含缺失列追加 __is_missing 二值信号保留缺测语义`
@@ -774,8 +774,8 @@ export class DatumSnapshotEngine {
       id: 'skew_scale',
       title:
         strategy === 'robust_indicator'
-          ? `偏态 Yeo-Johnson + RobustScaler 稳健缩放（保护二值列与目标列）`
-          : `1.5×IQR 异常值封顶 + StandardScaler 缩放`,
+          ? `分布偏态矫正与尺度归一化（Yeo-Johnson + RobustScaler）`
+          : `分布偏态矫正与尺度归一化（1.5×IQR 截尾 + Z-Score）`,
       desc:
         strategy === 'robust_indicator'
           ? `仅对 ${scopeLabel} |skew| >= ${guardrails.skewThreshold} 的连续列做 Yeo-Johnson 幂变换与 RobustScaler，保留有效重尾信号`
@@ -791,7 +791,7 @@ export class DatumSnapshotEngine {
     if (profile.roles.categoricalCols.length > 0) {
       steps.push({
         id: 'encode_categorical',
-        title: `类别变量智能编码（${profile.roles.categoricalCols.length} 列 · One-Hot / 频次编码）`,
+        title: `离散特征编码（${profile.roles.categoricalCols.length} 列 · One-Hot / 频次）`,
         desc: `低中基数（≤12 类）做 One-Hot 展开，高基数（>12 类）做频次编码；${this.splitMode === 'full_table' ? '全表生成数值矩阵' : '词表严格在 Train 拟合，Test 未见类别自动安全置 0'}`,
         checked: true,
         stepKind: 'encode_categorical',
@@ -1042,7 +1042,7 @@ export class DatumSnapshotEngine {
       return out;
     });
 
-    const pushed = this.pushSnapshot('Tier-1 格式标准化与自修复', step.code, newCols, newTypes, newRows, [...snap.splitTags], 'tier1_repair');
+    const pushed = this.pushSnapshot('模式解析与格式规范化', step.code, newCols, newTypes, newRows, [...snap.splitTags], 'tier1_repair');
     const repairedCols = [...dirtyNumCols, ...dirtyDateCols, ...compositePairCols];
     this.recordDecision(
       pushed.version,
@@ -1102,7 +1102,7 @@ export class DatumSnapshotEngine {
     }
 
     const pushed = this.pushSnapshot(
-      this.splitMode === 'full_table' ? '全表冗余拦截与去重' : '训练集泄露拦截与去重',
+      '冗余特征剔除与去重',
       step.code,
       newCols,
       newTypes,
@@ -1197,7 +1197,7 @@ export class DatumSnapshotEngine {
 
     const scopeName = this.splitMode === 'full_table' ? '全表' : 'Train';
     const pushed = this.pushSnapshot(
-      strategy === 'robust_indicator' ? `${scopeName} 拟合填补 + 缺失指示列` : `${scopeName} 拟合中位数/众数填补`,
+      strategy === 'robust_indicator' ? '缺失值插补与缺失指示' : '缺失值中位数 / 众数插补',
       step.code,
       newCols,
       newTypes,
@@ -1295,7 +1295,7 @@ export class DatumSnapshotEngine {
 
     const scopeName = this.splitMode === 'full_table' ? '全表' : 'Train';
     const pushed = this.pushSnapshot(
-      strategy === 'robust_indicator' ? '偏态 Yeo-Johnson + RobustScaler' : '1.5×IQR 异常值封顶 + StandardScaler',
+      strategy === 'robust_indicator' ? '分布偏态矫正与稳健缩放' : '1.5×IQR 截尾与标准化',
       step.code,
       [...snap.columns],
       [...snap.colTypes],
@@ -1444,7 +1444,7 @@ export class DatumSnapshotEngine {
     });
 
     const pushed = this.pushSnapshot(
-      '类别变量编码 (One-Hot / 频次)',
+      '离散特征编码',
       step.code,
       newCols,
       newTypes,

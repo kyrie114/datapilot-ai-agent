@@ -1,16 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { ComposerCard } from './components/datum/ComposerCard';
 import { SettingsModal } from './components/datum/SettingsModal';
-import { Sidebar } from './components/datum/Sidebar';
+import { DatumGridMark } from './components/datum/Sidebar';
 import { VisualStudio, type StudioTab } from './components/datum/VisualStudio';
 import workbenchDatasetsRaw from './data/workbench_datasets.json';
-import {
-  DEFAULT_SYSTEM_PROMPT,
-  hasLlmConfigured,
-  runLlmAgentLoop,
-  runLocalDiagnosticTurn,
-} from './datum/llmClient';
+import { DEFAULT_SYSTEM_PROMPT } from './datum/llmClient';
 import { DatumSnapshotEngine } from './datum/snapshotEngine';
 import type {
   AgentConfig,
@@ -38,8 +32,8 @@ const CFG_STORAGE_KEY = 'datum_agent_cfg_v3';
 function defaultConfig(): AgentConfig {
   return {
     connMode: 'direct',
-    endpoint: 'https://api.deepseek.com/v1/chat/completions',
-    model: 'deepseek-chat',
+    endpoint: '',
+    model: '',
     apiKey: '',
     thinking: false,
     execMode: 'plan_first',
@@ -79,7 +73,6 @@ function loadStoredConfig(): AgentConfig {
 function guessTargetAndTask(
   headers: string[],
   rawCsv: string,
-  userPrompt?: string,
 ): {
   targetCol: string;
   taskType: 'classification' | 'regression';
@@ -114,25 +107,11 @@ function guessTargetAndTask(
   const lowerHeaders = effectiveHeaders.map((h) => h.trim().toLowerCase());
   let targetCol = '';
 
-  const promptText = (userPrompt || '').trim();
-  if (promptText && /(目标|预测|标签|target|label|y\s*=)/i.test(promptText)) {
-    const promptLower = promptText.toLowerCase();
-    for (let i = 0; i < effectiveHeaders.length; i++) {
-      const col = effectiveHeaders[i];
-      if (col && promptLower.includes(col.toLowerCase())) {
-        targetCol = col;
-        break;
-      }
-    }
-  }
-
-  if (!targetCol) {
-    for (const cand of preferredNames) {
-      const idx = lowerHeaders.findIndex((h) => h === cand || h.endsWith(`_${cand}`));
-      if (idx !== -1) {
-        targetCol = effectiveHeaders[idx];
-        break;
-      }
+  for (const cand of preferredNames) {
+    const idx = lowerHeaders.findIndex((h) => h === cand || h.endsWith(`_${cand}`));
+    if (idx !== -1) {
+      targetCol = effectiveHeaders[idx];
+      break;
     }
   }
 
@@ -164,13 +143,8 @@ export function App() {
   const toastTimerRef = useRef<number | null>(null);
 
   const [config, setConfig] = useState<AgentConfig>(() => loadStoredConfig());
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth <= 900 : false,
-  );
-  const [stagedFile, setStagedFile] = useState<StagedFile | null>(null);
-  const [welcomeInput, setWelcomeInput] = useState('');
-  const [commandInput, setCommandInput] = useState('');
-  const [lastCommandNote, setLastCommandNote] = useState('');
+  const [excelContext, setExcelContext] = useState<StagedFile | null>(null);
+  const [dragOver, setDragOver] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [meta, setMeta] = useState<MetaBundle | null>(null);
   const [studioTab, setStudioTab] = useState<StudioTab>('viz');
@@ -193,21 +167,13 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => setToastShow(false), 2400);
   };
 
-  useEffect(() => {
-    const onResize = () => {
-      if (window.innerWidth <= 900) setSidebarCollapsed(true);
-    };
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
-
-  const syncMetaFromEngine = () => {
+  const syncMetaFromEngine = (activeConfig: AgentConfig = config) => {
     const nextMeta = engineRef.current.getMetaBundle();
     setMeta(nextMeta);
     const dash = engineRef.current.getVisualDashboard(
       selectedNumCol,
       selectedCatCol,
-      config.guardrails.skewThreshold,
+      activeConfig.guardrails.skewThreshold,
     );
     if (dash) {
       if (!selectedNumCol || !dash.numericCols.includes(selectedNumCol)) {
@@ -219,72 +185,53 @@ export function App() {
     }
   };
 
-  const openDatasetInStudio = (pendingFile: StagedFile, rawPrompt?: string) => {
-    const text = (rawPrompt || '').trim();
-    const inferred =
-      text && !pendingFile.targetCol
-        ? guessTargetAndTask(pendingFile.columns, pendingFile.rawCsv, text)
-        : { targetCol: pendingFile.targetCol, taskType: pendingFile.taskType };
-    const finalTargetCol = inferred.targetCol || pendingFile.targetCol;
-    const finalTaskType = inferred.targetCol ? inferred.taskType : pendingFile.taskType;
-    const effectiveMode = !finalTargetCol.trim() ? 'full_table' : (config.splitMode ?? 'ml_split');
+  const openDatasetInStudio = (
+    spec: Pick<StagedFile, 'name' | 'rawCsv' | 'targetCol' | 'taskType'>,
+    activeConfig: AgentConfig = config,
+  ) => {
+    const effectiveMode = !spec.targetCol.trim()
+      ? 'full_table'
+      : (activeConfig.splitMode ?? 'ml_split');
 
     const loadRes = engineRef.current.loadFromRawCsv(
-      pendingFile.name,
-      pendingFile.rawCsv,
-      finalTargetCol,
-      finalTaskType,
+      spec.name,
+      spec.rawCsv,
+      spec.targetCol,
+      spec.taskType,
       effectiveMode,
     );
     if (!loadRes.ok) {
-      showToast(loadRes.error || '数据装载失败');
+      showToast(loadRes.error || '数据集解析失败');
       return false;
     }
 
-    const profile = engineRef.current.inspectDataset(config.guardrails.skewThreshold);
-    const suggested = engineRef.current.buildSuggestedPlan(profile, config.strategy, config.guardrails);
+    const profile = engineRef.current.inspectDataset(activeConfig.guardrails.skewThreshold);
+    const suggested = engineRef.current.buildSuggestedPlan(
+      profile,
+      activeConfig.strategy,
+      activeConfig.guardrails,
+    );
     setPlanSteps(suggested);
     setCheckedStepIds(new Set(suggested.filter((s) => s.checked !== false).map((s) => s.id)));
     setExecutedStepMap({});
     setActiveStepId(null);
-    setLastCommandNote('');
     setStudioTab('viz');
-    setStagedFile(null);
-    setWelcomeInput('');
 
-    const dash = engineRef.current.getVisualDashboard('', '', config.guardrails.skewThreshold);
+    const dash = engineRef.current.getVisualDashboard(
+      '',
+      '',
+      activeConfig.guardrails.skewThreshold,
+    );
     setSelectedNumCol(dash?.selectedNumCol || '');
     setSelectedCatCol(dash?.selectedCatCol || '');
     setMeta(engineRef.current.getMetaBundle());
 
     if (loadRes.ingestionRepaired) {
-      showToast('已自动修复分隔符/脏表头格式并装载数据');
+      showToast('已自动识别分隔符与表头并完成结构装载');
+    } else {
+      showToast(`已装载 ${spec.name}`);
     }
     return true;
-  };
-
-  const handleSaveConfig = (next: AgentConfig) => {
-    setConfig(next);
-    try {
-      localStorage.setItem(CFG_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // ignore quota errors
-    }
-    setSettingsOpen(false);
-    if (engineRef.current.hasDataset()) {
-      const profile = engineRef.current.inspectDataset(next.guardrails.skewThreshold);
-      const updated = engineRef.current.buildSuggestedPlan(profile, next.strategy, next.guardrails);
-      setPlanSteps((prev) => {
-        // Keep executed step state cleanly while updating unchecked upcoming plans
-        if (Object.keys(executedStepMap).length === 0) {
-          setCheckedStepIds(new Set(updated.filter((s) => s.checked !== false).map((s) => s.id)));
-          return updated;
-        }
-        return prev;
-      });
-      syncMetaFromEngine();
-    }
-    showToast('设置已保存');
   };
 
   const handleFileUpload = async (file: File) => {
@@ -294,7 +241,7 @@ export function App() {
         const buf = await file.arrayBuffer();
         const wb = XLSX.read(buf, { type: 'array' });
         if (!wb.SheetNames.length) {
-          showToast('Excel 文件不包含任何工作表');
+          showToast('Excel 工作簿为空');
           return;
         }
         const sheetCsvMap: Record<string, string> = {};
@@ -305,10 +252,10 @@ export function App() {
         const rawCsv = sheetCsvMap[firstSheet];
         const parsed = parseRawCsv(rawCsv, ',', 0);
         const { targetCol, taskType } = guessTargetAndTask(parsed.headers, rawCsv);
-        setStagedFile({
+        const staged: StagedFile = {
           name: file.name,
           rawCsv,
-          encodingNote: wb.SheetNames.length > 1 ? `Excel · ${wb.SheetNames.length} Sheets` : 'Excel',
+          encodingNote: wb.SheetNames.length > 1 ? `Excel · ${wb.SheetNames.length} 工作表` : 'Excel',
           targetCol,
           taskType,
           columns: parsed.headers,
@@ -317,36 +264,34 @@ export function App() {
           sheetCsvMap,
           rowCountApprox: parsed.rows.length,
           colCountApprox: parsed.headers.length,
-        });
-        showToast(`已载入 ${file.name} (${parsed.rows.length}×${parsed.headers.length})`);
+        };
+        setExcelContext(staged.sheetNames && staged.sheetNames.length > 1 ? staged : null);
+        openDatasetInStudio(staged);
       } else {
         const res = await parseUploadedFileToRawCsv(file);
         const parsed = parseRawCsv(res.rawCsv, ',', 0);
         const { targetCol, taskType } = guessTargetAndTask(res.columns, res.rawCsv);
-        setStagedFile({
+        setExcelContext(null);
+        openDatasetInStudio({
           name: file.name,
           rawCsv: res.rawCsv,
-          encodingNote: res.encodingNote,
           targetCol,
           taskType,
-          columns: res.columns,
-          rowCountApprox: parsed.rows.length,
-          colCountApprox: res.columns.length,
-        });
-        showToast(`已载入 ${file.name} (${res.encodingNote})`);
+          columns: parsed.headers,
+        } as StagedFile);
       }
     } catch (err) {
-      showToast(`读取失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast(`文件读取失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
   const handleSwitchSheet = (sheetName: string) => {
-    if (!stagedFile?.sheetCsvMap?.[sheetName]) return;
-    const nextCsv = stagedFile.sheetCsvMap[sheetName];
+    if (!excelContext?.sheetCsvMap?.[sheetName]) return;
+    const nextCsv = excelContext.sheetCsvMap[sheetName];
     const parsed = parseRawCsv(nextCsv, ',', 0);
     const { targetCol, taskType } = guessTargetAndTask(parsed.headers, nextCsv);
-    setStagedFile({
-      ...stagedFile,
+    const updated: StagedFile = {
+      ...excelContext,
       rawCsv: nextCsv,
       activeSheet: sheetName,
       columns: parsed.headers,
@@ -354,38 +299,45 @@ export function App() {
       taskType,
       rowCountApprox: parsed.rows.length,
       colCountApprox: parsed.headers.length,
-    });
-  };
-
-  const handleWelcomeSend = async () => {
-    if (isRunning) return;
-    if (stagedFile) {
-      const ok = openDatasetInStudio(stagedFile, welcomeInput);
-      if (ok && welcomeInput.trim()) {
-        await runCustomCommand(welcomeInput.trim());
-      }
-      return;
-    }
-    if (welcomeInput.trim()) {
-      showToast('请先上传 CSV / Excel 或点选下方示例数据集');
-    }
+    };
+    setExcelContext(updated);
+    openDatasetInStudio(updated);
   };
 
   const handleQuickSample = (datasetId: string) => {
     const ds = WORKBENCH_DATASETS.find((d) => d.id === datasetId);
     if (!ds) return;
-    const parsed = parseRawCsv(ds.rawCsv, ds.defaultDelimiter, ds.defaultHeaderRow);
-    const staged: StagedFile = {
+    setExcelContext(null);
+    openDatasetInStudio({
       name: `${ds.id}.csv`,
       rawCsv: ds.rawCsv,
-      encodingNote: ds.group === 'holdout' ? 'Holdout · 含脏格式' : 'Sample CSV',
       targetCol: ds.targetCol,
       taskType: ds.taskType,
-      columns: parsed.headers,
-      rowCountApprox: parsed.rows.length,
-      colCountApprox: parsed.headers.length,
-    };
-    openDatasetInStudio(staged);
+    });
+  };
+
+  const handleSaveConfig = (next: AgentConfig) => {
+    setConfig(next);
+    try {
+      localStorage.setItem(CFG_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+    setSettingsOpen(false);
+    if (engineRef.current.hasDataset()) {
+      const profile = engineRef.current.inspectDataset(next.guardrails.skewThreshold);
+      const updated = engineRef.current.buildSuggestedPlan(
+        profile,
+        next.strategy,
+        next.guardrails,
+      );
+      if (Object.keys(executedStepMap).length === 0) {
+        setPlanSteps(updated);
+        setCheckedStepIds(new Set(updated.filter((s) => s.checked !== false).map((s) => s.id)));
+      }
+      syncMetaFromEngine(next);
+    }
+    showToast('策略配置已更新');
   };
 
   const executeSingleStep = (step: PlanStep) => {
@@ -421,8 +373,7 @@ export function App() {
         if (res.version) lastVer = res.version;
         await pause(280);
       }
-      setLastCommandNote(`已顺序执行 ${toRun.length} 步，当前快照 ${lastVer}`);
-      showToast(`全部完成 · ${lastVer}`);
+      showToast(`流水线执行完成 · ${lastVer}`);
     } finally {
       setActiveStepId(null);
       setIsRunning(false);
@@ -435,11 +386,9 @@ export function App() {
     const nextStep = planSteps.find((s) => checkedStepIds.has(s.id) && !executedStepMap[s.id]);
     if (!nextStep) return;
     const res = executeSingleStep(nextStep);
-    setLastCommandNote(
-      res.ok
-        ? `已执行「${nextStep.title}」→ ${res.version}（变更 ${res.changedCells ?? 0} 处）`
-        : `护栏拦截：${res.errorMsg || '未执行'}`,
-    );
+    if (res.ok && res.version) {
+      showToast(`已完成阶段 → ${res.version}`);
+    }
   };
 
   const handleResetV0 = () => {
@@ -448,102 +397,32 @@ export function App() {
     if (res.ok) {
       setExecutedStepMap({});
       setActiveStepId(null);
-      setLastCommandNote('已重置至原始快照 v0');
       syncMetaFromEngine();
-      showToast('已重置至 v0');
+      showToast('已回退至原始快照 v0');
     }
   };
 
   const handleSelectSnapshot = (ver: string) => {
     const res = engineRef.current.rollbackSnapshot(ver);
     if (!res.ok) {
-      showToast(res.error || '版本切换失败');
+      showToast(res.error || '快照切换失败');
       return;
     }
     syncMetaFromEngine();
-    showToast(`查看快照 ${ver}`);
+    showToast(`当前快照：${ver}`);
   };
 
-  const runCustomCommand = async (rawCmd: string) => {
-    const cmd = rawCmd.trim();
-    if (!cmd || isRunning) return;
-    setIsRunning(true);
-    setCommandInput('');
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    let latestSummary = '';
-    let latestProse = '';
-
-    const callbacks = {
-      onTrace: (entry: { label: string; content: string }) => {
-        latestSummary = `${entry.label}：${entry.content}`;
-      },
-      onReasoningChunk: () => {},
-      onProse: (md: string) => {
-        latestProse = md;
-      },
-      onFinishTrace: (summary: string) => {
-        if (summary) latestSummary = summary;
-      },
-      onProposePlan: () => {},
-      onAddArtifact: () => {},
-      onSyncMeta: () => {
-        syncMetaFromEngine();
-      },
-    };
-
-    try {
-      if (hasLlmConfigured(config)) {
-        await runLlmAgentLoop(
-          engineRef.current,
-          config,
-          [{ role: 'user', content: cmd }],
-          cmd,
-          controller.signal,
-          callbacks,
-        );
-      } else {
-        await runLocalDiagnosticTurn(
-          engineRef.current,
-          config,
-          cmd,
-          controller.signal,
-          callbacks,
-        );
-      }
-      const firstLine = latestProse
-        .split('\n')
-        .map((l) => l.replace(/[`*_#>-]/g, '').trim())
-        .find((l) => l.length > 0);
-      setLastCommandNote(latestSummary || firstLine || `已处理指令：${cmd}`);
-    } catch (err) {
-      if (!controller.signal.aborted) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setLastCommandNote(`执行异常：${msg}`);
-      }
-    } finally {
-      setIsRunning(false);
-      abortRef.current = null;
-      syncMetaFromEngine();
-    }
-  };
-
-  const handleNewChat = () => {
+  const handleReturnWelcome = () => {
     if (isRunning) abortRef.current?.abort();
     engineRef.current.reset();
     setMeta(null);
-    setStagedFile(null);
+    setExcelContext(null);
     setPlanSteps([]);
     setCheckedStepIds(new Set());
     setExecutedStepMap({});
     setActiveStepId(null);
     setSelectedNumCol('');
     setSelectedCatCol('');
-    setWelcomeInput('');
-    setCommandInput('');
-    setLastCommandNote('');
-    showToast('已新建会话');
   };
 
   const activeSnap = meta ? meta.snapshots[meta.currentIdx] : null;
@@ -565,105 +444,136 @@ export function App() {
         }}
       />
 
-      <Sidebar
-        collapsed={sidebarCollapsed}
-        meta={meta}
-        onCollapse={() => setSidebarCollapsed(true)}
-        onNewChat={handleNewChat}
-        onSelectSnapshot={handleSelectSnapshot}
-        onOpenSettings={() => setSettingsOpen(true)}
-      />
-
-      <main id="main-stage" className="main-stage">
-        <header className={`topbar ${meta ? 'bordered' : ''}`}>
+      <header className="topbar">
+        <div className="studio-container topbar-inner">
           <div className="topbar-left">
-            {sidebarCollapsed && (
-              <button
-                type="button"
-                className="icon-btn"
-                title="展开侧边栏"
-                aria-label="展开侧边栏"
-                onClick={() => setSidebarCollapsed(false)}
-              >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                  <rect x="3" y="4" width="18" height="16" rx="2.5" />
-                  <path d="M9 4v16" />
-                </svg>
-              </button>
-            )}
+            <button
+              type="button"
+              className="brand-home-btn"
+              onClick={handleReturnWelcome}
+              title={meta ? '返回数据集导入页' : 'Datum'}
+            >
+              <DatumGridMark size={18} />
+              <span className="brand-name">Datum</span>
+            </button>
+
             {meta && (
               <div className="session-pill">
+                <span className="session-sep" aria-hidden="true">/</span>
                 <span className="mono session-file">{meta.filename}</span>
+                {excelContext?.sheetNames && excelContext.sheetNames.length > 1 && (
+                  <select
+                    aria-label="切换工作表"
+                    className="sheet-select"
+                    value={excelContext.activeSheet}
+                    onChange={(e) => handleSwitchSheet(e.target.value)}
+                  >
+                    {excelContext.sheetNames.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <span className="dim mono session-meta">
-                  {activeSnap?.ver || 'v0'} · {meta.splitMode === 'full_table' ? '整表' : `75/25 (y=${meta.targetCol})`} · {activeSnap ? `${activeSnap.shape[0]}×${activeSnap.shape[1]}` : ''}
+                  {activeSnap?.ver || 'v0'} · {meta.splitMode === 'full_table' ? '全量表模式' : `75/25 分层隔离 (y=${meta.targetCol})`} · {activeSnap ? `${activeSnap.shape[0]}×${activeSnap.shape[1]}` : ''}
                 </span>
               </div>
             )}
           </div>
 
           <div className="topbar-right">
+            <button
+              type="button"
+              className="btn-quiet"
+              onClick={() => setSettingsOpen(true)}
+            >
+              预处理策略
+            </button>
             {meta && (
               <button
                 type="button"
                 className="btn-quiet"
                 onClick={() => fileInputRef.current?.click()}
               >
-                更换数据集
+                导入新数据集
               </button>
             )}
           </div>
-        </header>
+        </div>
+      </header>
 
+      <main id="main-stage" className="main-stage">
         {!meta ? (
           <div className="welcome-center">
             <div className="welcome-inner">
               <div className="welcome-head">
                 <h1 className="welcome-title">Datum</h1>
-                <p className="welcome-sub">上传任意 CSV / Excel，可视化追踪每一步防泄露清洗</p>
+                <p className="welcome-sub">面向表格数据的自动化防泄露预处理与实时可视化工具</p>
               </div>
 
-              <ComposerCard
-                value={welcomeInput}
-                placeholder="拖入 CSV / Excel，或输入清洗要求…"
-                rows={3}
-                stagedFile={stagedFile}
-                config={config}
-                isRunning={isRunning}
-                onChange={setWelcomeInput}
-                onSend={() => void handleWelcomeSend()}
-                onStop={() => abortRef.current?.abort()}
-                onTriggerUpload={() => fileInputRef.current?.click()}
-                onDropFile={(f) => void handleFileUpload(f)}
-                onRemoveStaged={() => setStagedFile(null)}
-                onSwitchSheet={handleSwitchSheet}
-                onOpenSettings={() => setSettingsOpen(true)}
-              />
+              <div
+                className={`dropzone-card ${dragOver ? 'dragover' : ''}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDragOver(false);
+                  const f = e.dataTransfer?.files?.[0];
+                  if (f) void handleFileUpload(f);
+                }}
+              >
+                <div className="dropzone-icon" aria-hidden="true">
+                  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="17 8 12 3 7 8" />
+                    <line x1="12" y1="3" x2="12" y2="15" />
+                  </svg>
+                </div>
+                <div className="dropzone-title">拖拽 CSV / Excel 文件至此，或点击选择本地文件</div>
+                <div className="dropzone-desc">
+                  支持 UTF-8 / GB18030 编码、多工作表 Excel，自动识别分隔符、表头与任务结构并进入可视化工作台
+                </div>
+                <button
+                  type="button"
+                  className="btn-signal"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  选择数据文件 (.csv / .xlsx)
+                </button>
+              </div>
 
-              <div className="sample-pills" aria-label="示例数据集">
-                <button
-                  type="button"
-                  className="sample-pill"
-                  onClick={() => handleQuickSample('holdout_01_er_semicolon')}
-                >
-                  <span>急诊分号表</span>
-                  <span className="sample-dim mono">295×11</span>
-                </button>
-                <button
-                  type="button"
-                  className="sample-pill"
-                  onClick={() => handleQuickSample('clinical_aki_dirty')}
-                >
-                  <span>高维泄露表</span>
-                  <span className="sample-dim mono">271×51</span>
-                </button>
-                <button
-                  type="button"
-                  className="sample-pill"
-                  onClick={() => handleQuickSample('house_price_dirty')}
-                >
-                  <span>回归缺失表</span>
-                  <span className="sample-dim mono">325×16</span>
-                </button>
+              <div className="sample-section">
+                <div className="sample-section-label">标准异构基准数据集</div>
+                <div className="sample-pills" aria-label="标准基准数据集">
+                  <button
+                    type="button"
+                    className="sample-pill"
+                    onClick={() => handleQuickSample('holdout_01_er_semicolon')}
+                  >
+                    <span>急诊分诊异构表</span>
+                    <span className="sample-dim mono">295×11</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sample-pill"
+                    onClick={() => handleQuickSample('clinical_aki_dirty')}
+                  >
+                    <span>临床高维指标表</span>
+                    <span className="sample-dim mono">271×51</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="sample-pill"
+                    onClick={() => handleQuickSample('house_price_dirty')}
+                  >
+                    <span>房价偏态回归表</span>
+                    <span className="sample-dim mono">325×16</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -677,8 +587,6 @@ export function App() {
             executedStepMap={executedStepMap}
             activeStepId={activeStepId}
             isRunning={isRunning}
-            commandInput={commandInput}
-            lastCommandNote={lastCommandNote}
             studioTab={studioTab}
             selectedNumCol={selectedNumCol}
             selectedCatCol={selectedCatCol}
@@ -697,10 +605,6 @@ export function App() {
             onRunNextStep={handleRunNextStep}
             onResetV0={handleResetV0}
             onSelectSnapshot={handleSelectSnapshot}
-            onChangeCommand={setCommandInput}
-            onSendCommand={() => void runCustomCommand(commandInput)}
-            onStop={() => abortRef.current?.abort()}
-            onOpenSettings={() => setSettingsOpen(true)}
             onToast={showToast}
           />
         )}
